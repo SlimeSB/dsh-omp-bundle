@@ -1,0 +1,33 @@
+{
+  "name": "dsh-omp-bundle",
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "files": [
+    "cordis.patch.yml",
+    "presets.patch.yml"
+  ],
+  "engines": {
+    "node": ">=20",
+    "dsh": ">=0.2.3-0 <0.3.0-0"
+  },
+  "scripts": {
+    "build": "node build/build.mjs",
+    "gen:presets": "node build/gen-presets.mjs",
+    "link:harness": "node scripts/link-harness.mjs",
+    "check": "node ../deepseek-harness/node_modules/typescript/bin/tsc -p tsconfig.check.json --noEmit && node ../deepseek-harness/node_modules/typescript/bin/tsc -p tsconfig.check.client.json --noEmit"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": [
+        "./cordis.patch.yml",
+        "./presets.patch.yml"
+      ]
+    }
+  },
+  "dependencies": {
+    "@dsh-omp/session-tree": "file:./packages/session-tree",
+    "@dsh-omp/tab-complete": "file:./packages/tab-complete",
+    "@dsh-omp/tree-compaction": "file:./packages/tree-compaction"
+  }
+}

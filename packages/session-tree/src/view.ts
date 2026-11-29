@@ -1,0 +1,302 @@
+import type { Context } from '@deepseek-ai/cordis'
+import { Session, foldRequestHeader } from '@deepseek-ai/dsh-session'
+import type {
+  EpochHeader, RequestContext, SessionEvent, SessionSeq, SessionSurface, SystemSurfaceNode,
+} from '@deepseek-ai/dsh-session'
+import type { Message, ToolHistory, ToolSchema } from '@deepseek-ai/dsh-llm'
+import { deepFreeze } from '@deepseek-ai/dsh-util-values'
+import { applyEvent, EMPTY_TREE, factsOf, keepRanges, onBranch } from '@dsh-omp/tree-core'
+import type { TreeState } from '@dsh-omp/tree-core'
+
+interface BranchView {
+  readonly surface: SessionSurface
+  readonly messages: readonly Message[]
+  readonly header: EpochHeader | undefined
+  readonly context: RequestContext | undefined
+  readonly toolHistory: ToolHistory
+}
+
+const treeCaches = new WeakMap<Session, { seq: number, state: TreeState }>()
+const viewCaches = new WeakMap<Session, { key: string, view: BranchView }>()
+
+const surfaceDescriptor = Object.getOwnPropertyDescriptor(Session.prototype, 'surface')
+const prototypeDeriveMessages = Session.prototype.deriveMessages
+const prototypeRequestHeader = Session.prototype.requestHeader
+const prototypeRequestContext = Session.prototype.requestContext
+const prototypeToolHistory = Session.prototype.toolHistory
+
+/** The unpatched surface: the real fold, used only for generation counters. */
+function realSurfaceOf(session: Session): SessionSurface {
+  const read: unknown = surfaceDescriptor?.get?.call(session)
+  if (read === null || typeof read !== 'object') throw new Error('omp-session-tree: Session.surface is not an accessor')
+  return read as SessionSurface
+}
+
+/** Fold every committed event into the tree, extending the cached state by new events only. */
+export function treeOf(session: Session): TreeState {
+  const end = session.seq
+  const cached = treeCaches.get(session)
+  let state = cached?.state ?? EMPTY_TREE
+  let at = cached?.seq ?? 0
+  for (; at < end; at += 1) {
+    const event = session.eventAt(at as SessionSeq)
+    if (event !== undefined) state = applyEvent(state, event)
+  }
+  treeCaches.set(session, { seq: end, state })
+  return state
+}
+
+function shadowOf(event: SessionEvent): { atSeq: SessionSeq, shadowed: readonly SessionSeq[] } | undefined {
+  const facts = factsOf(event)
+  if (facts.type !== 'plugin:omp-tree/shadow') return undefined
+  const data: unknown = facts.data
+  if (typeof data !== 'object' || data === null || !('atSeq' in data) || !('shadowed' in data)) return undefined
+  const atSeq: unknown = data.atSeq
+  const shadowed: unknown = data.shadowed
+  if (typeof atSeq !== 'number' || !Array.isArray(shadowed)) return undefined
+  // Parsed sequence numbers are branded only for typed reads.
+  return {
+    atSeq: atSeq as SessionSeq,
+    shadowed: shadowed.filter((seq): seq is SessionSeq => typeof seq === 'number'),
+  }
+}
+
+function replaceOpOf(op: unknown): { start: SessionSeq, end: SessionSeq } | undefined {
+  if (typeof op !== 'object' || op === null || !('op' in op) || op.op !== 'replace') return undefined
+  if (!('startSeq' in op) || !('endSeq' in op)) return undefined
+  const start: unknown = op.startSeq
+  const end: unknown = op.endSeq
+  if (typeof start !== 'number' || typeof end !== 'number') return undefined
+  // Parsed sequence numbers are branded only for typed reads.
+  return { start: start as SessionSeq, end: end as SessionSeq }
+}
+
+/** Replay one branch's surface: appends grow it, replacements and shadows rewrite it. */
+function foldNodes(events: readonly SessionEvent[], into: SessionSeq[], skip: ReadonlySet<number>): { replaceGeneration: number, contentGeneration: number } {
+  let replaceGeneration = 0
+  let contentGeneration = 0
+  const reindex = (): Map<SessionSeq, number> => new Map(into.map((seq, index) => [seq, index]))
+  let positions = reindex()
+  for (const event of events) {
+    const shadow = shadowOf(event)
+    if (shadow !== undefined) {
+      if (skip.has(shadow.atSeq)) continue
+      const shadowed = new Set(shadow.shadowed)
+      const found = shadow.shadowed
+        .map(seq => positions.get(seq))
+        .filter((index): index is number => index !== undefined)
+      if (found.length > 0) {
+        const first = Math.min(...found)
+        const kept = into.filter(seq => seq !== shadow.atSeq && !shadowed.has(seq))
+        kept.splice(first, 0, shadow.atSeq)
+        into.length = 0
+        into.push(...kept)
+        positions = reindex()
+      }
+      replaceGeneration += 1
+      contentGeneration += 1
+      continue
+    }
+    const op = replaceOpOf(factsOf(event).surfaceOp)
+    if (op === undefined) {
+      if (factsOf(event).surfaceOp === 'append' && !skip.has(event.seq)) {
+        into.push(event.seq)
+        positions.set(event.seq, into.length - 1)
+      }
+      continue
+    }
+    const start = positions.get(op.start)
+    const end = positions.get(op.end)
+    if (start === undefined || end === undefined || end < start) continue
+    into.splice(start, end - start + 1, event.seq)
+    positions = reindex()
+    replaceGeneration += 1
+    contentGeneration += 1
+  }
+  return { replaceGeneration, contentGeneration }
+}
+
+function buildView(session: Session, events: readonly SessionEvent[], skip: ReadonlySet<number>): BranchView {
+  const nodes: SessionSeq[] = []
+  const counters = foldNodes(events, nodes, skip)
+  const bySeq = new Map<SessionSeq, SessionEvent>()
+  for (const event of events) bySeq.set(event.seq, event)
+  const messages: Message[] = []
+  const systemNodes: SystemSurfaceNode[] = []
+  for (const seq of nodes) {
+    const event = bySeq.get(seq)
+    if (event === undefined) continue
+    const message = session.deriveEventMessage(event)
+    if (message !== null) messages.push(message)
+    if (event.type === 'system/message') systemNodes.push({ seq, isEmpty: event.data.message.content.length === 0 })
+  }
+  const history = new BranchToolHistory()
+  for (const event of events) history.apply(event)
+  const real = realSurfaceOf(session)
+  const surface: SessionSurface = {
+    nodes,
+    systemNodes,
+    replaceGeneration: real.replaceGeneration + counters.replaceGeneration,
+    contentGeneration: real.contentGeneration + counters.contentGeneration,
+  }
+  const lastContext = events.filter(event => event.type === 'request/context').at(-1)
+  return {
+    surface,
+    messages,
+    header: foldRequestHeader(events),
+    context: lastContext?.type === 'request/context' ? lastContext.data : undefined,
+    toolHistory: history.snapshot(),
+  }
+}
+
+/** The branch view for a session with a moved leaf; undefined keeps dsh's linear behaviour. */
+function viewOf(session: Session): BranchView | undefined {
+  const state = treeOf(session)
+  if (state.jumps.length === 0 && state.shadows.length === 0) return undefined
+  const key = `${session.seq}:${state.cursor}:${state.unshadows.join(',')}`
+  const cached = viewCaches.get(session)
+  if (cached?.key === key) return cached.view
+  const cancelled = new Set(state.unshadows)
+  const ranges = keepRanges(state)
+  const replay = new Set(state.shadows
+    .filter(shadow => !cancelled.has(shadow.seq) && onBranch(ranges, shadow.atSeq))
+    .map(shadow => shadow.seq))
+  const skip = new Set(state.shadows.filter(shadow => cancelled.has(shadow.seq)).map(shadow => shadow.atSeq))
+  const events: SessionEvent[] = []
+  for (let at = 0; at < session.seq; at += 1) {
+    if (!onBranch(ranges, at) && !replay.has(at)) continue
+    const event = session.eventAt(at as SessionSeq)
+    if (event !== undefined) events.push(event)
+  }
+  const view = buildView(session, events, skip)
+  viewCaches.set(session, { key, view })
+  return view
+}
+
+const ownKeys = ['surface', 'deriveMessages', 'requestHeader', 'requestContext', 'toolHistory'] as const
+
+/** Own-property patches leave the prototype native, so other plugins' sessions keep their behaviour. */
+function patchSession(session: Session): void {
+  Object.defineProperty(session, 'surface', {
+    configurable: true,
+    get(this: Session) {
+      return viewOf(this)?.surface ?? realSurfaceOf(this)
+    },
+  })
+  Object.defineProperty(session, 'deriveMessages', {
+    configurable: true,
+    writable: true,
+    value(this: Session) {
+      const view = viewOf(this)
+      return view === undefined ? prototypeDeriveMessages.call(this) : [...view.messages]
+    },
+  })
+  Object.defineProperty(session, 'requestHeader', {
+    configurable: true,
+    writable: true,
+    value(this: Session) {
+      const view = viewOf(this)
+      return view?.header ?? prototypeRequestHeader.call(this)
+    },
+  })
+  Object.defineProperty(session, 'requestContext', {
+    configurable: true,
+    writable: true,
+    value(this: Session) {
+      const view = viewOf(this)
+      return view === undefined ? prototypeRequestContext.call(this) : view.context
+    },
+  })
+  Object.defineProperty(session, 'toolHistory', {
+    configurable: true,
+    writable: true,
+    value(this: Session) {
+      const view = viewOf(this)
+      return view === undefined ? prototypeToolHistory.call(this) : view.toolHistory
+    },
+  })
+}
+
+/** Take over the branch view on live sessions only; the returned disposer restores them. */
+export function installBranchView(ctx: Context): () => void {
+  const patched = new Set<Session>()
+  const patch = (session: Session): void => {
+    if (patched.has(session)) return
+    patched.add(session)
+    patchSession(session)
+  }
+  const unpatch = (session: Session): void => {
+    if (!patched.delete(session)) return
+    for (const key of ownKeys) Reflect.deleteProperty(session, key)
+  }
+  for (const session of ctx.sessions.list()) patch(session)
+  const offCreated = ctx.on('session/created', patch)
+  const offDisposed = ctx.on('session/disposed', unpatch)
+  // The agent loop reads `surface` before `session/created`, so `prepare` hands it out patched.
+  const prepare = ctx.sessions.prepare.bind(ctx.sessions)
+  ctx.sessions.prepare = ((...args: Parameters<typeof prepare>) => {
+    const session = prepare(...args)
+    patchSession(session)
+    return session
+  }) as typeof prepare
+  return () => {
+    ctx.sessions.prepare = prepare
+    offCreated()
+    offDisposed()
+    for (const session of [...patched]) unpatch(session)
+  }
+}
+
+/** Copied from @deepseek-ai/dsh-session/src/tool-history.ts so it can fold one branch's events. */
+class BranchToolHistory {
+  private readonly headers = new Map<SessionSeq, readonly ToolSchema[]>()
+  private declared = new Map<string, ToolSchema>()
+  private active: readonly ToolSchema[] = []
+  private available = new Set<string>()
+  private baselineSeq: SessionSeq | undefined
+  private history: ToolHistory = deepFreeze({ tools: [], updates: [] })
+
+  apply(event: SessionEvent): void {
+    if (event.type === 'request/header') {
+      const tools = event.data.header.tools ?? []
+      this.headers.set(event.seq, tools)
+      const redeclared = tools.some((tool) => {
+        const before = this.declared.get(tool.name)
+        return before !== undefined && JSON.stringify(before) !== JSON.stringify(tool)
+      })
+      if (this.baselineSeq === undefined || event.data.reason === 'series' || event.data.startsSeries || redeclared) {
+        this.baselineSeq = event.seq
+        this.declared = new Map(tools.map(tool => [tool.name, tool]))
+        this.history = deepFreeze({ tools, updates: [] })
+        this.available = new Set(tools.map(tool => tool.name))
+      }
+      this.active = tools
+      return
+    }
+    if (event.type !== 'developer/message') return
+    const { message, headerSeq } = event.data
+    const definitions = headerSeq === undefined ? [] : this.headers.get(headerSeq)
+    const additions = message.content.flatMap((block) => {
+      if (block.type !== 'tool-addition') return []
+      const tool = definitions?.find(candidate => candidate.name === block.toolName)
+      if (tool === undefined) throw new Error(`tool history: missing definition for ${block.toolName}`)
+      return [tool]
+    })
+    for (const tool of additions) this.declared.set(tool.name, tool)
+    for (const block of message.content) {
+      if (block.type === 'tool-addition') this.available.add(block.toolName)
+      else if (block.type === 'tool-removal') this.available.delete(block.toolName)
+    }
+    this.history = deepFreeze({
+      tools: this.history.tools,
+      updates: [...this.history.updates, { messageId: message.id, additions }],
+    })
+  }
+
+  snapshot(): ToolHistory {
+    if (this.active.length !== this.available.size || this.active.some(tool => !this.available.has(tool.name))) {
+      return deepFreeze({ tools: this.active, updates: [] })
+    }
+    return this.history
+  }
+}

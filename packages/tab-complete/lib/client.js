@@ -1,0 +1,11 @@
+window.__ModuleLoader__.load({
+	id: "@dsh-omp/tab-complete",
+	factory: (require) => {
+		var module = { exports: {} };
+		var exports = module.exports;
+"use strict";var l=Object.defineProperty;var y=Object.getOwnPropertyDescriptor;var k=Object.getOwnPropertyNames;var C=Object.prototype.hasOwnProperty;var E=(e,n)=>{for(var o in n)l(e,o,{get:n[o],enumerable:!0})},g=(e,n,o,s)=>{if(n&&typeof n=="object"||typeof n=="function")for(let t of k(n))!C.call(e,t)&&t!==o&&l(e,t,{get:()=>n[t],enumerable:!(s=y(n,t))||s.enumerable});return e};var T=e=>g(l({},"__esModule",{value:!0}),e);var I={};E(I,{apply:()=>w,inject:()=>v});module.exports=T(I);var p=require("react"),b='[id^="dsh-slash-option-"][aria-selected="true"]',h=/(?:^|\s)\/[^\s/]*$/;function x(e,n){let o=e.querySelector('[class*="itemAlias"]')?.textContent?.trim();if(o!==void 0&&o!=="")return o;let s=e.querySelector('[class*="itemName"]')?.textContent?.trim();if(!(s===void 0||s===""))return n===n.toLowerCase()?s.toLowerCase():s}function S({inputActions:e,session:n}){let o=n.sessionId;return(0,p.useEffect)(()=>{let s=t=>{if(t.key!=="Tab"||t.shiftKey||t.ctrlKey||t.altKey||t.metaKey||t.isComposing||t.repeat||t.defaultPrevented)return;let i=t.target;if(!(i instanceof HTMLElement)||!i.isContentEditable)return;let u=i.closest("[data-conversation-session]");if(u===null||u.getAttribute("data-conversation-session")!==String(o))return;let c=document.querySelector(b);if(c===null||c.querySelector("kbd")!==null)return;let r=window.getSelection(),f=r?.focusNode;if(r===null||!r.isCollapsed||f?.nodeType!==Node.TEXT_NODE)return;let d=h.exec((f.textContent??"").slice(0,r.focusOffset))?.[0].trimStart();if(d===void 0)return;let m=x(c,d.slice(1));if(m===void 0)return;t.preventDefault(),t.stopImmediatePropagation();let a=e.captureInsertion();e.insertText(`/${m} `,{start:a.start-d.length,end:a.end,draftRev:a.draftRev})};return document.addEventListener("keydown",s,!0),()=>{document.removeEventListener("keydown",s,!0)}},[e,o]),null}var v=["slots"];function w(e){e.effect(()=>e.slots.inject("conversation.input.dock",()=>e.slots.register({name:"conversation.input.dock",id:"omp-tab-complete",order:90},S)),"omp-tab-complete: dock")}
+
+		return module.exports;
+	},
+	meta: () => ({ stylesheets: { 'src/client/panel.module.css': { text: () => "" } } }),
+});

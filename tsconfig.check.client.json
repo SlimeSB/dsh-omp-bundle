@@ -1,0 +1,13 @@
+{
+  "extends": "./tsconfig.client.json",
+  "compilerOptions": {
+    "paths": {
+      "@dsh-omp/tree-core": [
+        "./packages/tree-core/src/index.ts"
+      ],
+      "@dsh-omp/tree-core/host": [
+        "./packages/tree-core/src/host.ts"
+      ]
+    }
+  }
+}
