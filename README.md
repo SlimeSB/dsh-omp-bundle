@@ -12,10 +12,16 @@
 
 ## 安装
 
-插件依赖 Web 界面，需安装到 `web` 或基于 `web` 模板创建的 profile 中。以下命令在仓库根目录执行；`lib/` 已提交，无需构建：
+插件依赖 Web 界面，需安装到 `web` 或基于 `web` 模板创建的 profile 中。先在仓库根目录安装依赖并构建：
 
 ```bash
 pnpm install
+pnpm build
+```
+
+安装到 `web` profile：
+
+```bash
 dsh plugin --profile web add link:.
 dsh web
 ```
@@ -46,7 +52,7 @@ dsh ompbundle
 
 ## 开发
 
-仓库内已包含 `lib/` 构建产物，直接安装无需编译。本地修改时常用命令：
+`lib/` 是本地构建产物，不纳入版本控制；新克隆先执行 `pnpm install && pnpm build`。本地修改时常用命令：
 
 - `pnpm install`：安装 `esbuild`、`typescript` 与宿主 `@deepseek-ai/*` 类型
 - `pnpm build`：重新打包宿主与客户端产物到 `lib/`
