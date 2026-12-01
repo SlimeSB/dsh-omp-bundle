@@ -42,8 +42,10 @@ packages:
       '@deepseek-ai/cordis': '*'
       '@deepseek-ai/dsh-llm': '*'
       '@deepseek-ai/dsh-session': '*'
+      '@deepseek-ai/dsh-tools': '*'
       '@deepseek-ai/dsh-typert-protocol': '*'
       '@deepseek-ai/dsh-util-values': '*'
+      '@deepseek-ai/schemastery': '*'
     peerDependenciesMeta:
       '@deepseek-ai/cordis':
         optional: true
@@ -51,9 +53,13 @@ packages:
         optional: true
       '@deepseek-ai/dsh-session':
         optional: true
+      '@deepseek-ai/dsh-tools':
+        optional: true
       '@deepseek-ai/dsh-typert-protocol':
         optional: true
       '@deepseek-ai/dsh-util-values':
+        optional: true
+      '@deepseek-ai/schemastery':
         optional: true
 
   '@dsh-omp/tab-complete@file:packages/tab-complete':
@@ -67,13 +73,17 @@ packages:
     engines: {dsh: '>=0.2.3-0 <0.3.0-0', node: '>=20'}
     peerDependencies:
       '@deepseek-ai/dsh-brand': '*'
+      '@deepseek-ai/dsh-commands': '*'
       '@deepseek-ai/dsh-compaction': '*'
       '@deepseek-ai/dsh-llm': '*'
       '@deepseek-ai/dsh-session': '*'
       '@deepseek-ai/dsh-token-meter': '*'
       '@deepseek-ai/dsh-util-values': '*'
+      '@deepseek-ai/schemastery': '*'
     peerDependenciesMeta:
       '@deepseek-ai/dsh-brand':
+        optional: true
+      '@deepseek-ai/dsh-commands':
         optional: true
       '@deepseek-ai/dsh-compaction':
         optional: true
@@ -84,6 +94,8 @@ packages:
       '@deepseek-ai/dsh-token-meter':
         optional: true
       '@deepseek-ai/dsh-util-values':
+        optional: true
+      '@deepseek-ai/schemastery':
         optional: true
 
   '@standard-schema/spec@1.1.0':

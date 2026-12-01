@@ -1,3 +1,5 @@
 export * from './tree.ts'
+export * from './elide.ts'
+export * from './files.ts'
 export * from './select.ts'
 export * from './prompt.ts'

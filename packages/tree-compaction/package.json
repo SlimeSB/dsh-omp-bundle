@@ -16,14 +16,19 @@
   },
   "peerDependencies": {
     "@deepseek-ai/dsh-brand": "*",
+    "@deepseek-ai/dsh-commands": "*",
     "@deepseek-ai/dsh-compaction": "*",
     "@deepseek-ai/dsh-llm": "*",
     "@deepseek-ai/dsh-session": "*",
     "@deepseek-ai/dsh-token-meter": "*",
+    "@deepseek-ai/schemastery": "*",
     "@deepseek-ai/dsh-util-values": "*"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-brand": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-commands": {
       "optional": true
     },
     "@deepseek-ai/dsh-compaction": {
@@ -36,6 +41,9 @@
       "optional": true
     },
     "@deepseek-ai/dsh-token-meter": {
+      "optional": true
+    },
+    "@deepseek-ai/schemastery": {
       "optional": true
     },
     "@deepseek-ai/dsh-util-values": {

@@ -1,3 +1,4 @@
+import { parentsOf } from '@dsh-omp/tree-core'
 import type { TreeNode, TreeState } from '@dsh-omp/tree-core'
 
 /** One guide cell: whether an ancestor column continues below, and whether it holds the leaf. */
@@ -39,7 +40,10 @@ export interface ColumnsPlan {
   readonly branches: readonly ColumnBranch[]
 }
 
-export type TreeFilter = 'all' | 'user' | 'no-tools' | 'on-path' | 'labeled'
+export type TreeFilter = 'default' | 'all' | 'user' | 'no-tools' | 'on-path' | 'labeled'
+
+/** Mechanics rows, not entries; hidden by the default filter. */
+const BOOKKEEPING: ReadonlySet<string> = new Set(['system', 'model', 'label'])
 
 export const ROW_HEIGHT = 26
 const OVERSCAN = 6
@@ -56,31 +60,34 @@ interface Structure {
   readonly bySeq: Map<number, TreeNode>
   readonly children: Map<number | null, TreeNode[]>
   readonly roots: TreeNode[]
+  readonly parents: ReadonlyMap<number, number | null>
 }
 
-/** Children in log order; a node whose parent is missing counts as a root. */
+/** Children in log order over the nodes the surface kept; a replaced parent resolves to its replacement. */
 function structureOf(state: TreeState): Structure {
-  const bySeq = new Map(state.nodes.map(node => [node.seq, node]))
+  const parents = parentsOf(state)
+  const nodes = state.nodes.filter(node => parents.has(node.seq))
+  const bySeq = new Map(nodes.map(node => [node.seq, node]))
   const children = new Map<number | null, TreeNode[]>()
   const roots: TreeNode[] = []
-  for (const node of state.nodes) {
-    const key = node.parent !== null && bySeq.has(node.parent) ? node.parent : null
-    if (key === null) roots.push(node)
+  for (const node of nodes) {
+    const key = parents.get(node.seq) ?? null
+    if (key === null || !bySeq.has(key)) roots.push(node)
     const siblings = children.get(key)
     if (siblings === undefined) children.set(key, [node])
     else siblings.push(node)
   }
-  return { bySeq, children, roots }
+  return { bySeq, children, roots, parents }
 }
 
 /** Every node from the leaf up, as a set; a null leaf yields an empty path. */
 export function pathOf(state: TreeState): Set<number> {
-  const { bySeq } = structureOf(state)
+  const { parents } = structureOf(state)
   const path = new Set<number>()
   let cursor = state.cursor
   while (cursor !== null && !path.has(cursor)) {
     path.add(cursor)
-    cursor = bySeq.get(cursor)?.parent ?? null
+    cursor = parents.get(cursor) ?? null
   }
   return path
 }
@@ -109,9 +116,9 @@ function hotOf(children: Map<number | null, TreeNode[]>, roots: readonly TreeNod
   return hot
 }
 
-/** Pre-order rows (demo flatten): depth grows only at forks, children ordered by subtree size. */
-export function treeOf(state: TreeState, activeFirst = false): TreeLayout {
-  const { children, roots } = structureOf(state)
+/** Pre-order rows (demo flatten): depth grows only at forks; the active branch comes first, then subtree size, then seq. */
+export function treeOf(state: TreeState): TreeLayout {
+  const { children, roots, parents } = structureOf(state)
   const active = pathOf(state)
   const hot = hotOf(children, roots, active)
   const multiRoot = roots.length > 1
@@ -121,17 +128,14 @@ export function treeOf(state: TreeState, activeFirst = false): TreeLayout {
     for (const child of children.get(node.seq) ?? []) total += size.get(child.seq) ?? 0
     size.set(node.seq, total)
   }
-  const order = (siblings: readonly TreeNode[]): TreeNode[] => [...siblings].sort((left, right) => {
-    if (activeFirst) {
-      const branch = Number(active.has(right.seq)) - Number(active.has(left.seq))
-      if (branch !== 0) return branch
-    }
-    return (size.get(left.seq) ?? 0) - (size.get(right.seq) ?? 0) || left.seq - right.seq
-  })
+  const order = (siblings: readonly TreeNode[]): TreeNode[] => [...siblings].sort((left, right) =>
+    Number(active.has(right.seq)) - Number(active.has(left.seq))
+    || (size.get(left.seq) ?? 0) - (size.get(right.seq) ?? 0)
+    || left.seq - right.seq)
 
   const rows: TreeRow[] = []
   const stack: TreeRow[] = []
-  const rootsOrdered = roots
+  const rootsOrdered = order(roots)
   for (let index = rootsOrdered.length - 1; index >= 0; index -= 1) {
     const root = rootsOrdered[index]
     if (root === undefined) continue
@@ -145,8 +149,6 @@ export function treeOf(state: TreeState, activeFirst = false): TreeLayout {
       virtual: multiRoot,
     })
   }
-  const parents = new Map<number, number | null>()
-  for (const node of state.nodes) parents.set(node.seq, node.parent)
   while (stack.length > 0) {
     const row = stack.pop()
     if (row === undefined) break
@@ -158,8 +160,8 @@ export function treeOf(state: TreeState, activeFirst = false): TreeLayout {
     const connectorDisplayed = row.showConnector && !row.virtual
     const displayIndent = multiRoot ? Math.max(0, row.indent - 1) : row.indent
     const connectorPosition = Math.max(0, displayIndent - 1)
-    const parent = row.node.parent !== null && parents.has(row.node.parent) ? row.node.parent : null
-    const rendered = parent === null ? roots : order(children.get(parent) ?? [])
+    const parent = parents.get(row.node.seq) ?? null
+    const rendered = parent === null ? rootsOrdered : order(children.get(parent) ?? [])
     const below = rendered.slice(rendered.findIndex(sibling => sibling.seq === row.node.seq) + 1)
     const liveBelow = !row.isLast && below.some(sibling => hot.get(sibling.seq) === true)
     const childGutters = connectorDisplayed
@@ -205,14 +207,84 @@ export function nodeMatches(node: TreeNode, query: string): boolean {
 export function filterRows(layout: TreeLayout, filter: TreeFilter, query: string): TreeRow[] {
   const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean)
   return layout.rows.filter((row) => {
-    if (filter === 'user' && !(row.node.kind === 'compaction' || (row.node.kind === 'user' && !row.node.injected))) return false
-    if (filter === 'no-tools' && row.node.kind === 'tool') return false
+    if (filter === 'default' && BOOKKEEPING.has(row.node.kind)) return false
+    if (filter === 'user' && !(row.node.kind === 'user' && !row.node.injected)) return false
+    if (filter === 'no-tools' && (row.node.kind === 'tool' || BOOKKEEPING.has(row.node.kind))) return false
     if (filter === 'on-path' && !layout.active.has(row.node.seq)) return false
     if (filter === 'labeled' && row.node.label === null) return false
     if (tokens.length === 0) return true
     const text = `${row.node.kind} ${row.node.label ?? ''} ${row.node.preview}`.toLowerCase()
     return tokens.every(token => fuzzyToken(token, text))
   })
+}
+
+/** Where the leaf sits among its nearest fork's branches; `ahead` counts turns below that fork on the leaf's side. */
+export function treePositionOf(state: TreeState): { index: number, count: number, ahead: number } {
+  const { bySeq, children, parents } = structureOf(state)
+  const path: TreeNode[] = []
+  const seen = new Set<number>()
+  for (let cursor = state.cursor; cursor !== null && !seen.has(cursor);) {
+    const node = bySeq.get(cursor)
+    if (node === undefined) break
+    seen.add(cursor)
+    path.push(node)
+    cursor = parents.get(cursor) ?? null
+  }
+  for (const [at, node] of path.entries()) {
+    const parent = parents.get(node.seq) ?? null
+    const siblings = children.get(parent) ?? []
+    if (siblings.length < 2) continue
+    const index = siblings.findIndex(sibling => sibling.seq === node.seq) + 1
+    const ahead = Math.max(0, path.slice(0, at + 1).filter(isTurn).length - 1)
+    return { index, count: siblings.length, ahead }
+  }
+  return { index: 1, count: 1, ahead: 0 }
+}
+
+/** One rewind point the branch view offers: a user prompt or an assistant reply, tool output absorbed. */
+export interface RewindTarget {
+  readonly seq: number
+  readonly lastSeq: number
+  readonly kind: 'user' | 'assistant'
+  readonly text: string
+  readonly isUser: boolean
+}
+
+/** Every user prompt and assistant reply the surface kept, sorted by seq; an assistant's tool chain folds into it. */
+export function rewindTargetsOf(state: TreeState): RewindTarget[] {
+  const { bySeq, children } = structureOf(state)
+  const targets: RewindTarget[] = []
+  for (const node of bySeq.values()) {
+    if (node.kind === 'user' && !node.injected) {
+      targets.push({ seq: node.seq, lastSeq: node.seq, kind: 'user', text: node.preview, isUser: true })
+      continue
+    }
+    if (node.kind !== 'assistant') continue
+    let last = node.seq
+    for (;;) {
+      const kids = children.get(last) ?? []
+      let next: TreeNode | undefined
+      for (const kid of kids) if (kid.kind === 'tool') next = kid
+      if (next === undefined) break
+      last = next.seq
+    }
+    targets.push({ seq: node.seq, lastSeq: last, kind: 'assistant', text: node.preview, isUser: false })
+  }
+  return targets.sort((left, right) => left.seq - right.seq)
+}
+
+/** Real user prompts a fork at `boundary` drops from the child: everything after the cut on the current path. */
+export function droppedTurnsOf(state: TreeState, boundary: number): number {
+  const { bySeq } = structureOf(state)
+  let count = 0
+  let at = state.cursor
+  while (at !== null && at > boundary) {
+    const node = bySeq.get(at)
+    if (node === undefined) break
+    if (node.kind === 'user' && !node.injected) count += 1
+    at = node.parent
+  }
+  return count
 }
 
 /** Branch navigation in rendered order, plus where the selection sits at its nearest fork. */
@@ -229,8 +301,8 @@ export function branchNavOf(layout: TreeLayout, visible: readonly TreeRow[]): Br
   visible.forEach((row, at) => shown.set(row.node.seq, at))
   const children = new Map<number | null, number[]>()
   for (const row of layout.rows) {
-    const siblings = children.get(row.node.parent)
-    if (siblings === undefined) children.set(row.node.parent, [row.node.seq])
+    const siblings = children.get(layout.parents.get(row.node.seq) ?? null)
+    if (siblings === undefined) children.set(layout.parents.get(row.node.seq) ?? null, [row.node.seq])
     else siblings.push(row.node.seq)
   }
   const childrenOf = (seq: number | null): readonly number[] => children.get(seq) ?? []
@@ -307,24 +379,26 @@ function chainFrom(children: Map<number | null, TreeNode[]>, active: ReadonlySet
 
 /** The columns view: the focused node's ancestors above, then its siblings as columns (omp siblingPaths). */
 export function columnsOf(state: TreeState, focus: number | null = null): ColumnsPlan | null {
-  const { bySeq, children } = structureOf(state)
+  const { bySeq, children, parents } = structureOf(state)
   const tail = state.nodes[state.nodes.length - 1]
   const leaf = bySeq.get(focus ?? state.cursor ?? tail?.seq ?? -1)
   if (leaf === undefined) return { prefix: [], branches: [] }
   const live = pathOf(state)
   let anchor = leaf
   for (let guard = 0; guard < 100000 && !isTurn(anchor); guard += 1) {
-    const parent = anchor.parent === null ? undefined : bySeq.get(anchor.parent)
-    if (parent === undefined) break
-    anchor = parent
+    const parent = parents.get(anchor.seq) ?? null
+    const node = parent === null ? undefined : bySeq.get(parent)
+    if (node === undefined) break
+    anchor = node
   }
   const prefix: TreeNode[] = []
-  for (let parent = anchor.parent; parent !== null; parent = bySeq.get(parent)?.parent ?? null) {
+  for (let parent = parents.get(anchor.seq) ?? null; parent !== null; parent = parents.get(parent) ?? null) {
     const node = bySeq.get(parent)
     if (node === undefined) break
     if (isTurn(node)) prefix.unshift(node)
   }
-  const heads = (anchor.parent === null ? children.get(null) ?? [] : children.get(anchor.parent) ?? [])
+  const anchorParent = parents.get(anchor.seq) ?? null
+  const heads = (anchorParent === null ? children.get(null) ?? [] : children.get(anchorParent) ?? [])
     .map(head => ({ head, chain: chainFrom(children, live, head) }))
     .filter(branch => branch.chain.length > 0)
   if (heads.length > 1) return { prefix, branches: heads }

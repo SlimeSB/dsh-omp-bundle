@@ -3,10 +3,11 @@ import { Session, foldRequestHeader } from '@deepseek-ai/dsh-session'
 import type {
   EpochHeader, RequestContext, SessionEvent, SessionSeq, SessionSurface, SystemSurfaceNode,
 } from '@deepseek-ai/dsh-session'
+import { freezeMessage } from '@deepseek-ai/dsh-llm'
 import type { Message, ToolHistory, ToolSchema } from '@deepseek-ai/dsh-llm'
 import { deepFreeze } from '@deepseek-ai/dsh-util-values'
-import { applyEvent, EMPTY_TREE, factsOf, keepRanges, onBranch } from '@dsh-omp/tree-core'
-import type { TreeState } from '@dsh-omp/tree-core'
+import { applyEvent, elideMessage, elisionsOf, EMPTY_TREE, factsOf, keepRanges, onBranch } from '@dsh-omp/tree-core'
+import type { TreeElision, TreeState } from '@dsh-omp/tree-core'
 
 interface BranchView {
   readonly surface: SessionSurface
@@ -116,18 +117,44 @@ function foldNodes(events: readonly SessionEvent[], into: SessionSeq[], skip: Re
   return { replaceGeneration, contentGeneration }
 }
 
-function buildView(session: Session, events: readonly SessionEvent[], skip: ReadonlySet<number>): BranchView {
+/** Drop the assistant tool calls whose result the kept branch no longer contains. */
+function stripUnpairedToolCalls(messages: readonly Message[]): Message[] {
+  const answered = new Set<string>()
+  for (const message of messages) if (message.role === 'tool') answered.add(message.toolCallId)
+  const out: Message[] = []
+  for (const message of messages) {
+    if (message.role !== 'assistant') {
+      out.push(message)
+      continue
+    }
+    const content = message.content.filter(block => block.type !== 'tool-call' || answered.has(block.id))
+    if (content.length === message.content.length) {
+      out.push(message)
+      continue
+    }
+    if (content.length === 0) continue
+    out.push(freezeMessage({ ...message, content }))
+  }
+  return out
+}
+
+function buildView(session: Session, events: readonly SessionEvent[], skip: ReadonlySet<number>, elisions: readonly TreeElision[]): BranchView {
   const nodes: SessionSeq[] = []
   const counters = foldNodes(events, nodes, skip)
   const bySeq = new Map<SessionSeq, SessionEvent>()
   for (const event of events) bySeq.set(event.seq, event)
+  const elided = new Map<number, TreeElision>()
+  for (const elision of elisions) elided.set(elision.node, elision)
   const messages: Message[] = []
   const systemNodes: SystemSurfaceNode[] = []
   for (const seq of nodes) {
     const event = bySeq.get(seq)
     if (event === undefined) continue
     const message = session.deriveEventMessage(event)
-    if (message !== null) messages.push(message)
+    if (message !== null) {
+      const elision = elided.get(seq)
+      messages.push(elision === undefined ? message : freezeMessage(elideMessage(message, elision)))
+    }
     if (event.type === 'system/message') systemNodes.push({ seq, isEmpty: event.data.message.content.length === 0 })
   }
   const history = new BranchToolHistory()
@@ -142,7 +169,7 @@ function buildView(session: Session, events: readonly SessionEvent[], skip: Read
   const lastContext = events.filter(event => event.type === 'request/context').at(-1)
   return {
     surface,
-    messages,
+    messages: stripUnpairedToolCalls(messages),
     header: foldRequestHeader(events),
     context: lastContext?.type === 'request/context' ? lastContext.data : undefined,
     toolHistory: history.snapshot(),
@@ -152,7 +179,7 @@ function buildView(session: Session, events: readonly SessionEvent[], skip: Read
 /** The branch view for a session with a moved leaf; undefined keeps dsh's linear behaviour. */
 function viewOf(session: Session): BranchView | undefined {
   const state = treeOf(session)
-  if (state.jumps.length === 0 && state.shadows.length === 0) return undefined
+  if (state.jumps.length === 0 && state.shadows.length === 0 && state.elisions.length === 0) return undefined
   const key = `${session.seq}:${state.cursor}:${state.unshadows.join(',')}`
   const cached = viewCaches.get(session)
   if (cached?.key === key) return cached.view
@@ -168,7 +195,7 @@ function viewOf(session: Session): BranchView | undefined {
     const event = session.eventAt(at as SessionSeq)
     if (event !== undefined) events.push(event)
   }
-  const view = buildView(session, events, skip)
+  const view = buildView(session, events, skip, elisionsOf(state))
   viewCaches.set(session, { key, view })
   return view
 }

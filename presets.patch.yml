@@ -72,8 +72,6 @@
             config:
               - id: omp-tree-compaction
                 name: '@dsh-omp/tree-compaction'
-              - id: command-compact
-                name: '@deepseek-ai/dsh-command-compact'
           - id: delegation
             name: cordis:group
             group: true
@@ -199,8 +197,6 @@
             config:
               - id: omp-tree-compaction
                 name: '@dsh-omp/tree-compaction'
-              - id: command-compact
-                name: '@deepseek-ai/dsh-command-compact'
           - id: delegation
             name: cordis:group
             group: true

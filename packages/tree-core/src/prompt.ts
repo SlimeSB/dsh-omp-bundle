@@ -43,10 +43,80 @@ export const COMPACTION_INSTRUCTION = [
   '- Output only the checkpoint text; call no tools.',
 ].join('\n')
 
-/** Turn-prefix instruction for a split turn: the retained tail starts mid-turn. */
+/** Turn-prefix instruction for a split turn: the retained tail starts mid-turn (OMP prompt). */
 export const TURN_PREFIX_INSTRUCTION = [
-  'Condense ONLY the partial turn above into a few terse bullets so another model can continue it.',
-  'Preserve exact file paths, commands, error strings, identifiers, and numbers. Output only the bullets.',
+  'Turn prefix too large; recent-work suffix retained.',
+  '',
+  'MUST summarize prefix for retained suffix:',
+  '',
+  '## Original Request',
+  '',
+  '[What did the user ask for in this turn?]',
+  '',
+  '## Early Progress',
+  '- [Key decisions and work done in the prefix]',
+  '',
+  '## Context for Suffix',
+  '- [Information needed to understand the retained recent work]',
+  '',
+  'MUST output only the structured summary; NEVER extra text.',
+  '',
+  'MUST concise. MUST preserve exact file paths, function names, error messages, relevant tool outputs, and command results if present. MUST focus on information needed to understand the retained suffix.',
+].join('\n')
+
+/** Incremental compaction instruction: a prior checkpoint rides in `<previous-summary>`. */
+export const UPDATE_COMPACTION_INSTRUCTION = [
+  'Update existing handoff summary in <previous-summary> tags from new messages above for another LLM to resume.',
+  '',
+  'MUST:',
+  '- preserve all previous-summary information; add new progress, decisions, context.',
+  '- Progress: move completed "In Progress" items to "Done".',
+  '- update "Next Steps" for completed work.',
+  '- preserve exact file paths, function names, error messages.',
+  '- MAY remove irrelevant content.',
+  '- If new messages end with an unanswered user question/request: add it to Critical Context; replace any previous pending question if answered.',
+  '- output only the structured summary; NEVER extra text.',
+  '- keep sections concise.',
+  '- preserve relevant tool outputs/command results.',
+  '- include mentioned repository state changes (branch, uncommitted changes).',
+  '',
+  'Format (omit inapplicable sections):',
+  '',
+  '## Goal',
+  '[Preserve existing goals; add new ones if task expanded]',
+  '',
+  '## Constraints & Preferences',
+  '- [Preserve existing; add new ones discovered]',
+  '',
+  '## Progress',
+  '',
+  '### Done',
+  '- [x] [Include previously done and newly completed items]',
+  '',
+  '### In Progress',
+  '- [ ] [Current work—update based on progress]',
+  '',
+  '### Blocked',
+  '- [Current blockers—remove if resolved]',
+  '',
+  '## Key Decisions',
+  '- **[Decision]**: [Brief rationale] (preserve all previous, add new)',
+  '',
+  '## Next Steps',
+  '1. [Update based on current state]',
+  '',
+  '## Critical Context',
+  '- [Preserve important context; add new if needed]',
+  '',
+  '## Additional Notes',
+  '[Other important info not fitting above]',
+].join('\n')
+
+/** Display-only summary instructions: one PR-style description of the compacted span. */
+export const SHORT_SUMMARY_INSTRUCTION = [
+  'Summarize conversation changes as a pull request description.',
+  'MUST 2–3 sentences; first person (`I added…`, `I fixed…`); describe changes, not process.',
+  'NEVER mention tests, builds, or other validation steps; explain user request; ask questions.',
 ].join('\n')
 
 const CHECKPOINT_PREAMBLE =

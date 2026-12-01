@@ -23,6 +23,13 @@ const text: TypertRemoteCodecSpec = {
   jsonSchema: { type: 'string' },
 }
 
+const textOrNull: TypertRemoteCodecSpec = {
+  mode: 'strict',
+  typeSymbol: 'string | null',
+  create: () => z.string().nullable(),
+  jsonSchema: { type: ['string', 'null'] },
+}
+
 const settled: TypertRemoteCodecSpec = {
   mode: 'strict',
   typeSymbol: 'null',
@@ -54,12 +61,47 @@ const moved: TypertRemoteCodecSpec = {
   },
 }
 
+const images: TypertRemoteCodecSpec = {
+  mode: 'strict',
+  typeSymbol: 'omp-session-tree#Images',
+  create: () => z.array(z.unknown()),
+  jsonSchema: { type: 'array' },
+}
+
+const previewed: TypertRemoteCodecSpec = {
+  mode: 'strict',
+  typeSymbol: 'omp-session-tree#Preview',
+  create: () => z.object({
+    text: z.string(),
+    kind: z.string(),
+  }),
+  jsonSchema: {
+    type: 'object',
+    properties: {
+      text: { type: 'string' },
+      kind: { type: 'string' },
+    },
+    required: ['text', 'kind'],
+  },
+}
+
+const features: TypertRemoteCodecSpec = {
+  mode: 'strict',
+  typeSymbol: 'omp-session-tree#Features',
+  create: () => z.object({ branchSummary: z.boolean() }),
+  jsonSchema: {
+    type: 'object',
+    properties: { branchSummary: { type: 'boolean' } },
+    required: ['branchSummary'],
+  },
+}
+
 const spec: TypertRemoteSpec = {
   package: '@dsh-omp/session-tree',
   methods: {
     'ompSessionTree/move': {
       service: 'ompSessionTree',
-      description: 'Move the session-tree leaf to one user-message node.',
+      description: 'Move the session-tree leaf to one node.',
       invocation: { kind: 'direct' },
       scope: { context: 'agent', wire: 'agentId' },
       parameters: [
@@ -86,9 +128,17 @@ const spec: TypertRemoteSpec = {
           codec: flag,
           strictCodec: flag,
         },
+        {
+          name: 'customInstructions',
+          description: 'custom instructions for the abandoned-branch summary.',
+          source: 'json',
+          codec: text,
+          strictCodec: text,
+          acceptsUndefined: true,
+        },
       ],
       result: moved,
-      sourceLocation: { file: 'packages/session-tree/src/index.ts', line: 80, column: 3 },
+      sourceLocation: { file: 'packages/session-tree/src/index.ts', line: 212, column: 3 },
     },
     'ompSessionTree/label': {
       service: 'ompSessionTree',
@@ -121,7 +171,7 @@ const spec: TypertRemoteSpec = {
         },
       ],
       result: settled,
-      sourceLocation: { file: 'packages/session-tree/src/index.ts', line: 96, column: 3 },
+      sourceLocation: { file: 'packages/session-tree/src/index.ts', line: 181, column: 3 },
     },
     'ompSessionTree/cancelCompaction': {
       service: 'ompSessionTree',
@@ -147,7 +197,123 @@ const spec: TypertRemoteSpec = {
         },
       ],
       result: settled,
-      sourceLocation: { file: 'packages/session-tree/src/index.ts', line: 142, column: 3 },
+      sourceLocation: { file: 'packages/session-tree/src/index.ts', line: 190, column: 3 },
+    },
+    'ompSessionTree/cancelMove': {
+      service: 'ompSessionTree',
+      description: 'Abort the branch summary a live move is running.',
+      invocation: { kind: 'direct' },
+      scope: { context: 'agent', wire: 'agentId' },
+      parameters: [
+        {
+          name: 'agent',
+          wire: 'agentId',
+          description: 'receiving Agent resolved from the Remote Agent scope.',
+          source: 'lookup',
+          lookup: 'agent',
+          codec: sessionId,
+          strictCodec: sessionId,
+        },
+      ],
+      result: settled,
+      sourceLocation: { file: 'packages/session-tree/src/index.ts', line: 265, column: 3 },
+    },
+    'ompSessionTree/images': {
+      service: 'ompSessionTree',
+      description: 'Images a rewound user message carried.',
+      invocation: { kind: 'direct' },
+      scope: { context: 'agent', wire: 'agentId' },
+      parameters: [
+        {
+          name: 'agent',
+          wire: 'agentId',
+          description: 'receiving Agent resolved from the Remote Agent scope.',
+          source: 'lookup',
+          lookup: 'agent',
+          codec: sessionId,
+          strictCodec: sessionId,
+        },
+        {
+          name: 'node',
+          description: 'user-message tree node whose images are read.',
+          source: 'json',
+          codec: seq,
+          strictCodec: seq,
+        },
+      ],
+      result: images,
+      sourceLocation: { file: 'packages/session-tree/src/index.ts', line: 272, column: 3 },
+    },
+    'ompSessionTree/features': {
+      service: 'ompSessionTree',
+      description: 'Whether a jump may summarize the abandoned branch.',
+      invocation: { kind: 'direct' },
+      scope: { context: 'agent', wire: 'agentId' },
+      parameters: [
+        {
+          name: 'agent',
+          wire: 'agentId',
+          description: 'receiving Agent resolved from the Remote Agent scope.',
+          source: 'lookup',
+          lookup: 'agent',
+          codec: sessionId,
+          strictCodec: sessionId,
+        },
+      ],
+      result: features,
+      sourceLocation: { file: 'packages/session-tree/src/index.ts', line: 317, column: 3 },
+    },
+    'ompSessionTree/draft': {
+      service: 'ompSessionTree',
+      description: 'Full user text a rewound request restores into the editor.',
+      invocation: { kind: 'direct' },
+      scope: { context: 'agent', wire: 'agentId' },
+      parameters: [
+        {
+          name: 'agent',
+          wire: 'agentId',
+          description: 'receiving Agent resolved from the Remote Agent scope.',
+          source: 'lookup',
+          lookup: 'agent',
+          codec: sessionId,
+          strictCodec: sessionId,
+        },
+        {
+          name: 'node',
+          description: 'user-message tree node whose full text is read.',
+          source: 'json',
+          codec: seq,
+          strictCodec: seq,
+        },
+      ],
+      result: textOrNull,
+      sourceLocation: { file: 'packages/session-tree/src/index.ts', line: 281, column: 3 },
+    },
+    'ompSessionTree/preview': {
+      service: 'ompSessionTree',
+      description: 'Full text behind one tree row, for the panel preview.',
+      invocation: { kind: 'direct' },
+      scope: { context: 'agent', wire: 'agentId' },
+      parameters: [
+        {
+          name: 'agent',
+          wire: 'agentId',
+          description: 'receiving Agent resolved from the Remote Agent scope.',
+          source: 'lookup',
+          lookup: 'agent',
+          codec: sessionId,
+          strictCodec: sessionId,
+        },
+        {
+          name: 'node',
+          description: 'tree node whose full text is read.',
+          source: 'json',
+          codec: seq,
+          strictCodec: seq,
+        },
+      ],
+      result: previewed,
+      sourceLocation: { file: 'packages/session-tree/src/index.ts', line: 290, column: 3 },
     },
   },
 }

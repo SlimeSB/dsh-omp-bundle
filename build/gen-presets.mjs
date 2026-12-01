@@ -37,9 +37,9 @@ function rewrite(config, source) {
   const pruner = group.config.findIndex(row => row.id === 'tool-result-pruner')
   if (pruner >= 0) group.config.splice(pruner, 1)
   if (group.isolate !== undefined) delete group.isolate.toolResultPruner
-  if (!group.config.some(row => row.id === 'command-compact')) {
-    throw new Error(`${source.preset}: no command-compact row`)
-  }
+  const command = group.config.findIndex(row => row.id === 'command-compact')
+  if (command < 0) throw new Error(`${source.preset}: no command-compact row`)
+  group.config.splice(command, 1)
   return { id: source.id, name: '@deepseek-ai/dsh-agent-preset', config: out }
 }
 

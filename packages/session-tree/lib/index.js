@@ -49,14 +49,27 @@ var __privateMethod = (obj, member, method) => (__accessCheck(obj, member, "acce
 
 // packages/session-tree/src/index.ts
 import { Service } from "@deepseek-ai/cordis";
-import { appendPluginRecord } from "@deepseek-ai/dsh-session";
+import { appendPluginRecord as appendPluginRecord2 } from "@deepseek-ai/dsh-session";
 import { Remote, TypertRemoteService } from "@deepseek-ai/dsh-typert-protocol";
+import z from "@deepseek-ai/schemastery";
 import { z as zod } from "zod";
 
 // packages/tree-core/src/tree.ts
-var EMPTY_TREE = { nodes: [], cursor: null, jumps: [], shadows: [], unshadows: [] };
+var EMPTY_TREE = {
+  nodes: [],
+  cursor: null,
+  jumps: [],
+  shadows: [],
+  unshadows: [],
+  calls: {},
+  model: null,
+  replacements: [],
+  elisions: []
+};
 var OPEN_END = Number.MAX_SAFE_INTEGER;
 var PREVIEW_LIMIT = 160;
+var CALL_PREVIEW_LIMIT = 40;
+var BASH_PREVIEW_LIMIT = 50;
 function factsOf(event) {
   return event;
 }
@@ -80,10 +93,77 @@ function snippet(text) {
   return text.replace(/\s+/gu, " ").trim().slice(0, PREVIEW_LIMIT);
 }
 __name(snippet, "snippet");
+function collapsed(text, limit) {
+  return text.replace(/\s+/gu, " ").trim().slice(0, limit);
+}
+__name(collapsed, "collapsed");
+function stringOf(value) {
+  return typeof value === "string" ? value : void 0;
+}
+__name(stringOf, "stringOf");
+function pathOfArgs(args) {
+  return stringOf(args["file_path"]) ?? stringOf(args["path"]);
+}
+__name(pathOfArgs, "pathOfArgs");
+function formatToolCall(name, argsJson) {
+  const fallback = `[${name}: ${collapsed(argsJson, CALL_PREVIEW_LIMIT)}]`;
+  let parsed;
+  try {
+    parsed = JSON.parse(argsJson);
+  } catch {
+    return fallback;
+  }
+  const args = asRecord(parsed);
+  if (args === void 0) return fallback;
+  switch (name) {
+    case "read": {
+      const path = pathOfArgs(args);
+      if (path === void 0) return fallback;
+      const offset = args["offset"];
+      const limit = args["limit"];
+      const start = typeof offset === "number" ? offset : 1;
+      if (typeof limit !== "number") return typeof offset === "number" ? `[read: ${path}:${start}-]` : `[read: ${path}]`;
+      return `[read: ${path}:${start}-${start + limit - 1}]`;
+    }
+    case "write": {
+      const path = pathOfArgs(args);
+      return path === void 0 ? fallback : `[write: ${path}]`;
+    }
+    case "edit": {
+      const path = pathOfArgs(args);
+      return path === void 0 ? fallback : `[edit: ${path}]`;
+    }
+    case "bash": {
+      const command = stringOf(args["command"]);
+      return command === void 0 ? fallback : `[bash: ${collapsed(command, BASH_PREVIEW_LIMIT)}]`;
+    }
+    case "grep": {
+      const pattern = stringOf(args["pattern"]);
+      return pattern === void 0 ? fallback : `[grep: /${pattern}/ in ${pathOfArgs(args) ?? "."}]`;
+    }
+    case "glob": {
+      const pattern = stringOf(args["pattern"]);
+      return pattern === void 0 ? fallback : `[glob: ${pattern}]`;
+    }
+    case "ls":
+      return `[ls: ${pathOfArgs(args) ?? "."}]`;
+    default:
+      return fallback;
+  }
+}
+__name(formatToolCall, "formatToolCall");
+function stripBranchSummary(text) {
+  return text.replace(/^\s*<branch-summary>\s*/u, "").replace(/\s*<\/branch-summary>\s*$/u, "");
+}
+__name(stripBranchSummary, "stripBranchSummary");
 function kindOf(event) {
   switch (factsOf(event).type) {
     case "user/message":
-      return "user";
+      return sourceOf(event) === "omp-tree/branch-summary" ? "branch-summary" : "user";
+    case "developer/message":
+      return "developer";
+    case "system/message":
+      return "system";
     case "assistant/message":
       return "assistant";
     case "tool/result":
@@ -95,28 +175,50 @@ function kindOf(event) {
   }
 }
 __name(kindOf, "kindOf");
-function previewOf(event) {
+function previewOf(event, calls = {}) {
   const facts = factsOf(event);
   if (facts.type === "compaction/summary") {
     const record = asRecord(facts.data);
     return record === void 0 || !("summary" in record) ? "" : snippet(textOf(record["summary"]));
   }
   if (facts.type === "user/message") {
-    const text2 = snippet(textOf(asRecord(facts.data)?.["content"]));
-    return text2 === "" ? "(no content)" : text2;
+    const raw = textOf(asRecord(facts.data)?.["content"]);
+    const text = snippet(sourceOf(event) === "omp-tree/branch-summary" ? stripBranchSummary(raw) : raw);
+    return text === "" ? "(no content)" : text;
   }
-  if (facts.type !== "assistant/message" && facts.type !== "tool/result") return "";
-  const message = asRecord(asRecord(facts.data)?.["message"]);
-  const text = snippet(textOf(message?.["content"]));
-  if (text !== "") return text;
-  if (facts.type === "tool/result") return message?.["isError"] === true ? "(failed)" : "(tool result)";
-  return "(no content)";
+  if (facts.type === "developer/message" || facts.type === "system/message") {
+    const message = asRecord(asRecord(facts.data)?.["message"]);
+    const text = snippet(textOf(message?.["content"]));
+    return text === "" ? "(no content)" : text;
+  }
+  if (facts.type === "tool/result") {
+    const message = asRecord(asRecord(facts.data)?.["message"]);
+    const callId = message?.["toolCallId"];
+    if (typeof callId === "string") {
+      const label = calls[callId];
+      if (label !== void 0) return label;
+    }
+    const text = snippet(textOf(message?.["content"]));
+    if (text !== "") return text;
+    return message?.["isError"] === true ? "(failed)" : "(tool result)";
+  }
+  if (facts.type === "assistant/message") {
+    const message = asRecord(asRecord(facts.data)?.["message"]);
+    const text = snippet(textOf(message?.["content"]));
+    return text === "" ? "(no content)" : text;
+  }
+  if (facts.type === "plugin:omp-tree/label") {
+    const label = asRecord(facts.data)?.["label"];
+    return typeof label === "string" && label !== "" ? `[label: ${label}]` : "[label: (cleared)]";
+  }
+  return "";
 }
 __name(previewOf, "previewOf");
 var REAL_SOURCES = /* @__PURE__ */ new Set(["user", "retry", "command"]);
 function sourceOf(event) {
-  if (kindOf(event) !== "user") return null;
-  const kind = asRecord(asRecord(factsOf(event).data)?.["source"])?.["kind"];
+  const facts = factsOf(event);
+  if (facts.type !== "user/message") return null;
+  const kind = asRecord(asRecord(facts.data)?.["source"])?.["kind"];
   return typeof kind === "string" && !REAL_SOURCES.has(kind) ? kind : null;
 }
 __name(sourceOf, "sourceOf");
@@ -130,6 +232,36 @@ function labelOf(event) {
   return { node, label };
 }
 __name(labelOf, "labelOf");
+function elisionOf(event) {
+  const facts = factsOf(event);
+  if (facts.type !== "plugin:omp-tree/elide") return null;
+  const data = asRecord(facts.data);
+  const node = data?.["node"];
+  const tokens = data?.["tokens"];
+  const preview = data?.["preview"];
+  if (typeof node !== "number" || typeof tokens !== "number" || typeof preview !== "string") return null;
+  if (data?.["kind"] === "tool-result") {
+    const replacement = data["replacement"];
+    if (typeof replacement !== "string") return null;
+    return { node, kind: "tool-result", replacement, tokens, preview };
+  }
+  if (data?.["kind"] !== "text") return null;
+  const raw = data["regions"];
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  const regions = [];
+  for (const item of raw) {
+    const region = asRecord(item);
+    const block = region?.["block"];
+    const start = region?.["start"];
+    const end = region?.["end"];
+    const replacement = region?.["replacement"];
+    if (typeof block !== "number" || typeof start !== "number" || typeof end !== "number" || typeof replacement !== "string") return null;
+    if (start > end) return null;
+    regions.push({ block, start, end, replacement });
+  }
+  return { node, kind: "text", regions, tokens, preview };
+}
+__name(elisionOf, "elisionOf");
 function jumpOf(event) {
   const facts = factsOf(event);
   if (facts.type !== "plugin:omp-tree/jump") return null;
@@ -138,19 +270,28 @@ function jumpOf(event) {
   return typeof node === "number" && Number.isSafeInteger(node) ? { target: node } : null;
 }
 __name(jumpOf, "jumpOf");
-function replacedStartOf(event) {
+function replacedRangeOf(event) {
   const op = asRecord(factsOf(event).surfaceOp);
   if (op?.["op"] !== "replace") return null;
   const start = op["startSeq"];
-  return typeof start === "number" ? start : null;
+  const end = op["endSeq"];
+  if (typeof start !== "number" || typeof end !== "number" || end < start) return null;
+  return { start, end };
 }
-__name(replacedStartOf, "replacedStartOf");
+__name(replacedRangeOf, "replacedRangeOf");
 function parentOf(state, event) {
-  const start = replacedStartOf(event);
-  if (start === null) return state.cursor;
-  return state.nodes.find((node) => node.seq === start)?.parent ?? state.cursor;
+  const range = replacedRangeOf(event);
+  if (range === null) return state.cursor;
+  return state.nodes.find((node) => node.seq === range.start)?.parent ?? state.cursor;
 }
 __name(parentOf, "parentOf");
+function withoutCall(calls, callId) {
+  if (typeof callId !== "string" || !Object.hasOwn(calls, callId)) return calls;
+  const next = {};
+  for (const [id, label] of Object.entries(calls)) if (id !== callId) next[id] = label;
+  return next;
+}
+__name(withoutCall, "withoutCall");
 function applyEvent(state, event) {
   const facts = factsOf(event);
   const jump = jumpOf(event);
@@ -164,7 +305,15 @@ function applyEvent(state, event) {
   if (label !== null) {
     if (!state.nodes.some((node) => node.seq === label.node)) return state;
     const value = label.label === "" ? null : label.label;
-    return { ...state, nodes: state.nodes.map((node) => node.seq === label.node ? { ...node, label: value } : node) };
+    const preview2 = previewOf(event, state.calls);
+    return {
+      ...state,
+      nodes: [
+        ...state.nodes.map((node) => node.seq === label.node ? { ...node, label: value } : node),
+        { seq: facts.seq, parent: state.cursor, kind: "label", preview: preview2, injected: false, source: null, label: null }
+      ],
+      cursor: facts.seq
+    };
   }
   if (facts.type === "plugin:omp-tree/shadow") {
     const data = asRecord(facts.data);
@@ -188,15 +337,62 @@ function applyEvent(state, event) {
     if (typeof target === "number" && !state.nodes.some((node) => node.seq === target)) return state;
     return { ...state, unshadows: [...state.unshadows, shadow], cursor: target ?? state.cursor };
   }
+  const elision = elisionOf(event);
+  if (elision !== null) {
+    if (!state.nodes.some((node) => node.seq === elision.node)) return state;
+    return {
+      ...state,
+      nodes: state.nodes.map((node) => node.seq === elision.node ? { ...node, preview: elision.preview } : node),
+      elisions: [...state.elisions, { seq: facts.seq, ...elision }]
+    };
+  }
+  if (facts.type === "plugin:omp-tree/short-summary") {
+    const data = asRecord(facts.data);
+    const summary = data?.["summary"];
+    const text = data?.["text"];
+    if (typeof summary !== "number" || typeof text !== "string") return state;
+    if (!state.nodes.some((node) => node.seq === summary && node.kind === "compaction")) return state;
+    return { ...state, nodes: state.nodes.map((node) => node.seq === summary ? { ...node, preview: snippet(text) } : node) };
+  }
+  if (facts.type === "request/header") {
+    const header = asRecord(asRecord(facts.data)?.["header"]);
+    const config = asRecord(header?.["config"]);
+    const provider = config?.["provider"];
+    const model = config?.["model"];
+    if (typeof provider !== "string" || typeof model !== "string") return state;
+    const key = `${provider}/${model}`;
+    if (key === state.model) return state;
+    return {
+      ...state,
+      nodes: [...state.nodes, { seq: facts.seq, parent: state.cursor, kind: "model", preview: `[model: ${key}]`, injected: false, source: null, label: null }],
+      cursor: facts.seq,
+      model: key
+    };
+  }
+  if (facts.type === "tool/call") {
+    const data = asRecord(facts.data);
+    const callId = data?.["callId"];
+    const name = data?.["name"];
+    const args = data?.["arguments"];
+    if (typeof callId !== "string" || typeof name !== "string" || typeof args !== "string") return state;
+    return { ...state, calls: { ...state.calls, [callId]: formatToolCall(name, args) } };
+  }
+  const range = replacedRangeOf(event);
+  const replacements = range === null ? state.replacements : [...state.replacements, { seq: facts.seq, ...range }];
   const kind = kindOf(event);
-  if (kind === null) return state;
+  if (kind === null) {
+    return replacements === state.replacements ? state : { ...state, replacements };
+  }
   const source = sourceOf(event);
+  const preview = previewOf(event, state.calls);
+  const calls = kind === "tool" ? withoutCall(state.calls, asRecord(asRecord(facts.data)?.["message"])?.["toolCallId"]) : state.calls;
+  const replacedBeforeLeaf = range !== null && state.nodes.some((node) => node.parent !== null && node.parent >= range.start && node.parent <= range.end);
   return {
-    nodes: [...state.nodes, { seq: facts.seq, parent: parentOf(state, event), kind, preview: previewOf(event), injected: source !== null, source, label: null }],
-    cursor: facts.seq,
-    jumps: state.jumps,
-    shadows: state.shadows,
-    unshadows: state.unshadows
+    ...state,
+    nodes: [...state.nodes, { seq: facts.seq, parent: parentOf(state, event), kind, preview, injected: source !== null, source, label: null }],
+    cursor: replacedBeforeLeaf ? state.cursor : facts.seq,
+    calls,
+    replacements
   };
 }
 __name(applyEvent, "applyEvent");
@@ -227,10 +423,131 @@ function onBranch(ranges, seq) {
   return ranges.some((range) => seq >= range.start && seq <= range.end);
 }
 __name(onBranch, "onBranch");
-function isBranchPoint(node) {
-  return node.kind === "user" && !node.injected || node.kind === "compaction";
+function elisionsOf(state) {
+  const ranges = keepRanges(state);
+  return state.elisions.filter((elision) => onBranch(ranges, elision.seq));
 }
-__name(isBranchPoint, "isBranchPoint");
+__name(elisionsOf, "elisionsOf");
+function replacedOf(state) {
+  const ranges = keepRanges(state);
+  const hidden = /* @__PURE__ */ new Set();
+  for (const replacement of state.replacements) {
+    if (!onBranch(ranges, replacement.seq)) continue;
+    for (let seq = replacement.start; seq <= replacement.end; seq += 1) hidden.add(seq);
+  }
+  return [...hidden].sort((left, right) => left - right);
+}
+__name(replacedOf, "replacedOf");
+
+// packages/tree-core/src/elide.ts
+function elideToolResult(message, replacement) {
+  const first = message.content.findIndex((block) => block.type === "text" && block.text.length > 0);
+  if (first < 0) return message;
+  const content = [];
+  for (const [index, block] of message.content.entries()) {
+    if (block.type !== "text") content.push(block);
+    else if (index === first) content.push({ type: "text", text: replacement });
+  }
+  return { ...message, content };
+}
+__name(elideToolResult, "elideToolResult");
+function elideText(message, regions) {
+  const byBlock = /* @__PURE__ */ new Map();
+  for (const region of regions) {
+    const list = byBlock.get(region.block);
+    if (list === void 0) byBlock.set(region.block, [region]);
+    else list.push(region);
+  }
+  let changed = false;
+  const content = message.content.map((block, index) => {
+    if (block.type !== "text") return block;
+    const list = byBlock.get(index);
+    if (list === void 0) return block;
+    let text = block.text;
+    for (const region of [...list].sort((left, right) => right.start - left.start)) {
+      if (region.start < 0 || region.end > text.length || region.start > region.end) continue;
+      text = text.slice(0, region.start) + region.replacement + text.slice(region.end);
+    }
+    if (text === block.text) return block;
+    changed = true;
+    return { type: "text", text };
+  });
+  return changed ? { ...message, content } : message;
+}
+__name(elideText, "elideText");
+function elideMessage(message, elision) {
+  if (elision.kind === "tool-result") {
+    return message.role === "tool" ? elideToolResult(message, elision.replacement) : message;
+  }
+  return elideText(message, elision.regions);
+}
+__name(elideMessage, "elideMessage");
+
+// packages/tree-core/src/files.ts
+function filesOf(events) {
+  const read = /* @__PURE__ */ new Set();
+  const modified = /* @__PURE__ */ new Set();
+  const collect = /* @__PURE__ */ __name((name, raw) => {
+    if (typeof name !== "string" || typeof raw !== "string") return;
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    const args = typeof parsed === "object" && parsed !== null ? parsed : void 0;
+    if (name === "apply_patch") {
+      const input = args?.["input"];
+      if (typeof input === "string") {
+        for (const match of input.matchAll(/^\*\*\* (?:Add|Update|Delete) File: (.+)$/gmu)) {
+          const path2 = match[1]?.trim() ?? "";
+          if (path2 !== "" && !path2.includes("://")) modified.add(path2);
+        }
+      }
+      return;
+    }
+    const path = args?.["file_path"] ?? args?.["path"];
+    if (typeof path !== "string" || path === "" || path.includes("://")) return;
+    if (name === "read") read.add(path);
+    else if (name === "write" || name === "edit") modified.add(path);
+  }, "collect");
+  for (const event of events) {
+    const facts = factsOf(event);
+    if (facts.type === "tool/call") {
+      const data = facts.data;
+      collect(data?.["name"], data?.["arguments"]);
+      continue;
+    }
+    if (facts.type !== "assistant/message") continue;
+    const message = facts.data?.message;
+    for (const block of message?.content ?? []) {
+      const call = block;
+      if (call.type !== "tool-call") continue;
+      collect(call.name, call.arguments);
+    }
+  }
+  return { read: [...read].sort(), modified: [...modified].sort() };
+}
+__name(filesOf, "filesOf");
+var FILE_LIST_LIMIT = 20;
+function filesBlock(files) {
+  const read = new Set(files.read);
+  const modified = new Set(files.modified);
+  const all = [...read, ...modified].filter((path, index, list) => list.indexOf(path) === index).sort();
+  const shown = all.slice(0, FILE_LIST_LIMIT);
+  const reads = shown.filter((path) => read.has(path) && !modified.has(path));
+  const writes = shown.filter((path) => modified.has(path) && !read.has(path));
+  const both = shown.filter((path) => read.has(path) && modified.has(path));
+  const lines = [];
+  if (reads.length > 0) lines.push(`Read: ${reads.join(", ")}`);
+  if (writes.length > 0) lines.push(`Write: ${writes.join(", ")}`);
+  if (both.length > 0) lines.push(`RW: ${both.join(", ")}`);
+  if (all.length > FILE_LIST_LIMIT) lines.push(`[\u2026${all.length - FILE_LIST_LIMIT} files elided\u2026]`);
+  return lines.length === 0 ? "" : `<files>
+${lines.join("\n")}
+</files>`;
+}
+__name(filesBlock, "filesBlock");
 
 // packages/tree-core/src/prompt.ts
 var OPEN_TAG = "<compacted-summary>";
@@ -273,8 +590,74 @@ var COMPACTION_INSTRUCTION = [
   "- Output only the checkpoint text; call no tools."
 ].join("\n");
 var TURN_PREFIX_INSTRUCTION = [
-  "Condense ONLY the partial turn above into a few terse bullets so another model can continue it.",
-  "Preserve exact file paths, commands, error strings, identifiers, and numbers. Output only the bullets."
+  "Turn prefix too large; recent-work suffix retained.",
+  "",
+  "MUST summarize prefix for retained suffix:",
+  "",
+  "## Original Request",
+  "",
+  "[What did the user ask for in this turn?]",
+  "",
+  "## Early Progress",
+  "- [Key decisions and work done in the prefix]",
+  "",
+  "## Context for Suffix",
+  "- [Information needed to understand the retained recent work]",
+  "",
+  "MUST output only the structured summary; NEVER extra text.",
+  "",
+  "MUST concise. MUST preserve exact file paths, function names, error messages, relevant tool outputs, and command results if present. MUST focus on information needed to understand the retained suffix."
+].join("\n");
+var UPDATE_COMPACTION_INSTRUCTION = [
+  "Update existing handoff summary in <previous-summary> tags from new messages above for another LLM to resume.",
+  "",
+  "MUST:",
+  "- preserve all previous-summary information; add new progress, decisions, context.",
+  '- Progress: move completed "In Progress" items to "Done".',
+  '- update "Next Steps" for completed work.',
+  "- preserve exact file paths, function names, error messages.",
+  "- MAY remove irrelevant content.",
+  "- If new messages end with an unanswered user question/request: add it to Critical Context; replace any previous pending question if answered.",
+  "- output only the structured summary; NEVER extra text.",
+  "- keep sections concise.",
+  "- preserve relevant tool outputs/command results.",
+  "- include mentioned repository state changes (branch, uncommitted changes).",
+  "",
+  "Format (omit inapplicable sections):",
+  "",
+  "## Goal",
+  "[Preserve existing goals; add new ones if task expanded]",
+  "",
+  "## Constraints & Preferences",
+  "- [Preserve existing; add new ones discovered]",
+  "",
+  "## Progress",
+  "",
+  "### Done",
+  "- [x] [Include previously done and newly completed items]",
+  "",
+  "### In Progress",
+  "- [ ] [Current work\u2014update based on progress]",
+  "",
+  "### Blocked",
+  "- [Current blockers\u2014remove if resolved]",
+  "",
+  "## Key Decisions",
+  "- **[Decision]**: [Brief rationale] (preserve all previous, add new)",
+  "",
+  "## Next Steps",
+  "1. [Update based on current state]",
+  "",
+  "## Critical Context",
+  "- [Preserve important context; add new if needed]",
+  "",
+  "## Additional Notes",
+  "[Other important info not fitting above]"
+].join("\n");
+var SHORT_SUMMARY_INSTRUCTION = [
+  "Summarize conversation changes as a pull request description.",
+  "MUST 2\u20133 sentences; first person (`I added\u2026`, `I fixed\u2026`); describe changes, not process.",
+  "NEVER mention tests, builds, or other validation steps; explain user request; ask questions."
 ].join("\n");
 
 // packages/tree-core/src/summarize.ts
@@ -338,10 +721,11 @@ function finishError(finish) {
 __name(finishError, "finishError");
 
 // packages/session-tree/src/index.ts
-import { createUserMessage } from "@deepseek-ai/dsh-llm";
+import { createUserMessage as createUserMessage2 } from "@deepseek-ai/dsh-llm";
 
 // packages/session-tree/src/view.ts
 import { Session, foldRequestHeader } from "@deepseek-ai/dsh-session";
+import { freezeMessage } from "@deepseek-ai/dsh-llm";
 import { deepFreeze as deepFreeze2 } from "@deepseek-ai/dsh-util-values";
 var treeCaches = /* @__PURE__ */ new WeakMap();
 var viewCaches = /* @__PURE__ */ new WeakMap();
@@ -434,18 +818,43 @@ function foldNodes(events, into, skip) {
   return { replaceGeneration, contentGeneration };
 }
 __name(foldNodes, "foldNodes");
-function buildView(session, events, skip) {
+function stripUnpairedToolCalls(messages) {
+  const answered = /* @__PURE__ */ new Set();
+  for (const message of messages) if (message.role === "tool") answered.add(message.toolCallId);
+  const out = [];
+  for (const message of messages) {
+    if (message.role !== "assistant") {
+      out.push(message);
+      continue;
+    }
+    const content = message.content.filter((block) => block.type !== "tool-call" || answered.has(block.id));
+    if (content.length === message.content.length) {
+      out.push(message);
+      continue;
+    }
+    if (content.length === 0) continue;
+    out.push(freezeMessage({ ...message, content }));
+  }
+  return out;
+}
+__name(stripUnpairedToolCalls, "stripUnpairedToolCalls");
+function buildView(session, events, skip, elisions) {
   const nodes = [];
   const counters = foldNodes(events, nodes, skip);
   const bySeq = /* @__PURE__ */ new Map();
   for (const event of events) bySeq.set(event.seq, event);
+  const elided = /* @__PURE__ */ new Map();
+  for (const elision of elisions) elided.set(elision.node, elision);
   const messages = [];
   const systemNodes = [];
   for (const seq of nodes) {
     const event = bySeq.get(seq);
     if (event === void 0) continue;
     const message = session.deriveEventMessage(event);
-    if (message !== null) messages.push(message);
+    if (message !== null) {
+      const elision = elided.get(seq);
+      messages.push(elision === void 0 ? message : freezeMessage(elideMessage(message, elision)));
+    }
     if (event.type === "system/message") systemNodes.push({ seq, isEmpty: event.data.message.content.length === 0 });
   }
   const history = new BranchToolHistory();
@@ -460,7 +869,7 @@ function buildView(session, events, skip) {
   const lastContext = events.filter((event) => event.type === "request/context").at(-1);
   return {
     surface,
-    messages,
+    messages: stripUnpairedToolCalls(messages),
     header: foldRequestHeader(events),
     context: lastContext?.type === "request/context" ? lastContext.data : void 0,
     toolHistory: history.snapshot()
@@ -469,7 +878,7 @@ function buildView(session, events, skip) {
 __name(buildView, "buildView");
 function viewOf(session) {
   const state = treeOf(session);
-  if (state.jumps.length === 0 && state.shadows.length === 0) return void 0;
+  if (state.jumps.length === 0 && state.shadows.length === 0 && state.elisions.length === 0) return void 0;
   const key = `${session.seq}:${state.cursor}:${state.unshadows.join(",")}`;
   const cached = viewCaches.get(session);
   if (cached?.key === key) return cached.view;
@@ -483,7 +892,7 @@ function viewOf(session) {
     const event = session.eventAt(at);
     if (event !== void 0) events.push(event);
   }
-  const view = buildView(session, events, skip);
+  const view = buildView(session, events, skip, elisionsOf(state));
   viewCaches.set(session, { key, view });
   return view;
 }
@@ -612,9 +1021,202 @@ var BranchToolHistory = class {
   }
 };
 
+// packages/session-tree/src/tools.ts
+import { createUserMessage } from "@deepseek-ai/dsh-llm";
+import { appendPluginRecord } from "@deepseek-ai/dsh-session";
+import { defineTool } from "@deepseek-ai/dsh-tools";
+var CHECKPOINT_REMINDER = "You are in an active checkpoint. You MUST call rewind with your investigation findings before yielding.";
+var REWIND_PREAMBLE = "Checkpoint called and rewound. Report retained below. Need explore again \u2192 new `checkpoint`.";
+function recordOf(value) {
+  return typeof value === "object" && value !== null ? value : void 0;
+}
+__name(recordOf, "recordOf");
+function checkpointStateOf(session) {
+  let active = null;
+  let pending = null;
+  let completed = false;
+  const ranges = keepRanges(treeOf(session));
+  for (let at = 0; at < session.seq; at += 1) {
+    const event = session.eventAt(at);
+    if (event === void 0) continue;
+    const facts = factsOf(event);
+    if (!onBranch(ranges, facts.seq)) continue;
+    if (facts.type === "plugin:omp-tree/checkpoint") {
+      const data = recordOf(facts.data);
+      const node = data?.["node"];
+      const call = data?.["call"];
+      const goal = data?.["goal"];
+      const startedAt = data?.["startedAt"];
+      if ((node === null || typeof node === "number") && typeof call === "string" && typeof goal === "string" && typeof startedAt === "string") {
+        active = { seq: facts.seq, node, call, goal, startedAt };
+        pending = null;
+        completed = false;
+      }
+      continue;
+    }
+    const checkpoint = recordOf(facts.data)?.["checkpoint"];
+    if (active === null || checkpoint !== active.seq) continue;
+    if (facts.type === "plugin:omp-tree/rewind") {
+      const report = recordOf(facts.data)?.["report"];
+      if (typeof report === "string") pending = report;
+    } else if (facts.type === "plugin:omp-tree/rewind-done") {
+      active = null;
+      pending = null;
+      completed = true;
+    }
+  }
+  return { active, pending, completed };
+}
+__name(checkpointStateOf, "checkpointStateOf");
+function resultNodeOf(session, call) {
+  for (const seq of session.surface.nodes) {
+    const event = session.eventAt(seq);
+    if (event?.type !== "tool/result") continue;
+    if (String(event.data.message.toolCallId) === call) return seq;
+  }
+  return null;
+}
+__name(resultNodeOf, "resultNodeOf");
+function applyRewind(ctx, agent, state) {
+  const checkpoint = state.active;
+  if (checkpoint === null || state.pending === null) return;
+  const session = agent.session;
+  const target = resultNodeOf(session, checkpoint.call) ?? checkpoint.node;
+  if (target !== treeOf(session).cursor) appendPluginRecord(session, "plugin:omp-tree/jump", { node: target });
+  session.append("user/message", createUserMessage({
+    content: [{ type: "text", text: `<branch-summary>
+${REWIND_PREAMBLE}
+
+Report:
+${state.pending}
+</branch-summary>` }],
+    source: { kind: "omp-tree/branch-summary" }
+  }), { surfaceOp: "append" });
+  appendPluginRecord(session, "plugin:omp-tree/rewind-done", { checkpoint: checkpoint.seq });
+  ctx.logger.info(`omp-session-tree: rewound session ${session.id} to checkpoint ${checkpoint.seq}`);
+}
+__name(applyRewind, "applyRewind");
+function registerTreeTools(ctx, enabled) {
+  if (!enabled) return;
+  const reminded = /* @__PURE__ */ new WeakMap();
+  ctx.effect(() => ctx.tools.register(defineTool({
+    name: "checkpoint",
+    description: "Context checkpoint before exploratory work; a later rewind keeps only the report. MUST rewind before yielding after starting a checkpoint. NEVER start one while another is active.",
+    parameters: {
+      goal: { type: "string", required: true, description: "investigation goal" }
+    },
+    output: {
+      schema: {
+        type: "object",
+        properties: {
+          goal: { type: "string", required: true },
+          startedAt: { type: "string", required: true }
+        },
+        additionalProperties: false
+      },
+      render: /* @__PURE__ */ __name((_args, value) => [{ type: "text", text: `Checkpoint: ${value.goal}
+Finish exploration and formulate findings.` }], "render")
+    },
+    async execute(args, exec) {
+      const agent = exec.agent;
+      if (agent === void 0) throw new Error("checkpoint requires an agent");
+      const session = agent.session;
+      if (checkpointStateOf(session).active !== null) throw new Error("Checkpoint already active.");
+      const startedAt = (/* @__PURE__ */ new Date()).toISOString();
+      appendPluginRecord(session, "plugin:omp-tree/checkpoint", {
+        goal: args.goal,
+        call: String(exec.callId),
+        node: treeOf(session).cursor,
+        startedAt
+      });
+      return { goal: args.goal, startedAt };
+    }
+  })), "omp-session-tree: checkpoint tool");
+  ctx.effect(() => ctx.tools.register(defineTool({
+    name: "rewind",
+    description: "End the active checkpoint: rewind the branch to it, replacing the intermediate exploration with your report.",
+    parameters: {
+      report: { type: "string", required: true, description: "what the investigation found" }
+    },
+    output: {
+      schema: {
+        type: "object",
+        properties: {
+          report: { type: "string", required: true },
+          rewound: { type: "boolean", required: true }
+        },
+        additionalProperties: false
+      },
+      render: /* @__PURE__ */ __name(() => [{ type: "text", text: "Rewind requested.\nReport captured for context replacement." }], "render")
+    },
+    async execute(args, exec) {
+      const agent = exec.agent;
+      if (agent === void 0) throw new Error("rewind requires an agent");
+      const session = agent.session;
+      const state = checkpointStateOf(session);
+      if (state.active === null) {
+        throw new Error(state.completed ? "Checkpoint already completed; continue from the retained rewind report instead of calling rewind again." : "No active checkpoint. Create a checkpoint before calling rewind.");
+      }
+      if (state.pending !== null) throw new Error("Rewind already requested; it applies before the next step.");
+      if (args.report.trim() === "") throw new Error("Report cannot be empty.");
+      appendPluginRecord(session, "plugin:omp-tree/rewind", { checkpoint: state.active.seq, report: args.report });
+      return { report: args.report, rewound: true };
+    }
+  })), "omp-session-tree: rewind tool");
+  ctx.on("agent/pre-step", async ({ agent, signal }, next) => {
+    if (!signal.aborted) {
+      try {
+        applyRewind(ctx, agent, checkpointStateOf(agent.session));
+      } catch (error) {
+        ctx.logger.warn(`omp-session-tree: rewind failed: ${String(error)}`);
+      }
+    }
+    return next();
+  });
+  ctx.on("agent/turn-stopping", ({ agent }) => {
+    let state = checkpointStateOf(agent.session);
+    if (state.pending !== null) {
+      try {
+        applyRewind(ctx, agent, state);
+        state = checkpointStateOf(agent.session);
+      } catch (error) {
+        ctx.logger.warn(`omp-session-tree: rewind failed: ${String(error)}`);
+      }
+    }
+    const active = state.active;
+    if (active === null || state.pending !== null) {
+      reminded.delete(agent.session);
+      return;
+    }
+    if (reminded.get(agent.session) === active.seq) return;
+    reminded.set(agent.session, active.seq);
+    try {
+      agent.steer(createUserMessage({
+        content: [{ type: "text", text: CHECKPOINT_REMINDER }],
+        source: { kind: "omp-tree/checkpoint-reminder" }
+      }));
+    } catch (error) {
+      ctx.logger.warn(`omp-session-tree: checkpoint reminder failed: ${String(error)}`);
+    }
+  });
+}
+__name(registerTreeTools, "registerTreeTools");
+
 // packages/session-tree/src/index.ts
 var BRANCH_SUMMARY_INSTRUCTION = "Summarize the abandoned branch for the next turn: what was attempted, what was decided, which files changed, and what remains open. Plain text only.";
+var BRANCH_SUMMARY_PREAMBLE = "User explored another conversation branch, then returned here.\nExploration summary:";
 var SUMMARY_MAX_TOKENS = 2048;
+var PREVIEW_MAX_CHARS = 16e3;
+var controllers = /* @__PURE__ */ new WeakMap();
+function textOfBlocks(blocks) {
+  if (!Array.isArray(blocks)) return "";
+  return blocks.flatMap((block) => {
+    if (typeof block !== "object" || block === null || !("type" in block) || block.type !== "text") return [];
+    if (!("text" in block) || typeof block.text !== "string") return [];
+    return [block.text];
+  }).join("\n");
+}
+__name(textOfBlocks, "textOfBlocks");
 function userTextOf(session, seq) {
   const event = session.eventAt(seq);
   if (event === void 0 || event.type !== "user/message") return null;
@@ -622,31 +1224,42 @@ function userTextOf(session, seq) {
   return text === "" ? null : text;
 }
 __name(userTextOf, "userTextOf");
-function abandonedMessages(session, state, leaf) {
-  const ranges = keepRanges({ ...state, jumps: [...state.jumps, { seq: session.seq, target: leaf }] });
-  const messages = [];
-  for (const seq of session.surface.nodes) {
-    if (onBranch(ranges, seq)) continue;
-    const event = session.eventAt(seq);
-    const message = event === void 0 ? null : session.deriveEventMessage(event);
-    if (message !== null) messages.push(message);
+function abandonedEvents(session, state, leaf) {
+  const next = keepRanges({ ...state, jumps: [...state.jumps, { seq: session.seq, target: leaf }] });
+  const current = keepRanges(state);
+  const events = [];
+  for (let at = 0; at < session.seq; at += 1) {
+    if (!onBranch(current, at) || onBranch(next, at)) continue;
+    const event = session.eventAt(at);
+    if (event !== void 0) events.push(event);
   }
-  return messages;
+  return events;
 }
-__name(abandonedMessages, "abandonedMessages");
+__name(abandonedEvents, "abandonedEvents");
+function fitToWindow(ctx, agent, messages, reserveTokens) {
+  const meter = ctx.get("tokenMeter");
+  const contextWindow = agent.session.requestContext()?.contextWindow;
+  if (meter === void 0 || contextWindow === void 0) return messages;
+  const budget = contextWindow - reserveTokens;
+  const kept = [];
+  let total = 0;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (message === void 0) continue;
+    const tokens = meter.estimateMessage(message);
+    if (kept.length > 0 && total + tokens > budget) break;
+    total += tokens;
+    kept.unshift(message);
+  }
+  return kept;
+}
+__name(fitToWindow, "fitToWindow");
 function imagesOf(session, seq) {
   const event = session.eventAt(seq);
   if (event === void 0 || event.type !== "user/message") return [];
   return event.data.content.filter((block) => block.type === "image");
 }
 __name(imagesOf, "imagesOf");
-function jumpable(session, node) {
-  if (isBranchPoint(node)) return true;
-  if (node.kind !== "assistant") return false;
-  const event = session.eventAt(node.seq);
-  return event !== void 0 && event.type === "assistant/message" && !event.data.message.content.some((block) => block.type === "tool-call");
-}
-__name(jumpable, "jumpable");
 function checkpointOf(session, summary) {
   for (let at = summary + 1; at < session.seq; at += 1) {
     const event = session.eventAt(at);
@@ -660,7 +1273,7 @@ var treeSchema = zod.object({
   nodes: zod.array(zod.object({
     seq: zod.number().int().nonnegative(),
     parent: zod.number().int().nonnegative().nullable(),
-    kind: zod.enum(["user", "assistant", "tool", "compaction"]),
+    kind: zod.enum(["user", "assistant", "tool", "compaction", "branch-summary", "developer", "system", "model", "label"]),
     preview: zod.string(),
     injected: zod.boolean(),
     source: zod.string().nullable(),
@@ -677,30 +1290,71 @@ var treeSchema = zod.object({
     shadowed: zod.array(zod.number().int().nonnegative()),
     tokens: zod.number().int().nonnegative()
   }).strict()),
-  unshadows: zod.array(zod.number().int().nonnegative())
+  unshadows: zod.array(zod.number().int().nonnegative()),
+  elisions: zod.array(zod.union([
+    zod.object({
+      seq: zod.number().int().nonnegative(),
+      node: zod.number().int().nonnegative(),
+      kind: zod.literal("tool-result"),
+      replacement: zod.string(),
+      tokens: zod.number().int().nonnegative(),
+      preview: zod.string()
+    }).strict(),
+    zod.object({
+      seq: zod.number().int().nonnegative(),
+      node: zod.number().int().nonnegative(),
+      kind: zod.literal("text"),
+      regions: zod.array(zod.object({
+        block: zod.number().int().nonnegative(),
+        start: zod.number().int().nonnegative(),
+        end: zod.number().int().nonnegative(),
+        replacement: zod.string()
+      }).strict()).min(1),
+      tokens: zod.number().int().nonnegative(),
+      preview: zod.string()
+    }).strict()
+  ])),
+  calls: zod.record(zod.string(), zod.string()),
+  model: zod.string().nullable(),
+  replacements: zod.array(zod.object({
+    seq: zod.number().int().nonnegative(),
+    start: zod.number().int().nonnegative(),
+    end: zod.number().int().nonnegative()
+  }).strict())
 }).strict();
 var treeProjection = {
   key: "ompTree",
-  stateVersion: 8,
+  stateVersion: 12,
   stateSchema: treeSchema,
   init: /* @__PURE__ */ __name(() => EMPTY_TREE, "init"),
   apply: applyEvent,
   wire: { viewSchema: treeSchema, view: /* @__PURE__ */ __name((state) => state, "view"), summary: false }
 };
-var _move_dec, _cancelCompaction_dec, _label_dec, _a, _init, _b;
+var _preview_dec, _draft_dec, _features_dec, _images_dec, _cancelMove_dec, _move_dec, _cancelCompaction_dec, _label_dec, _a, _init, _b;
 var _SessionTreeService = class _SessionTreeService extends (_b = TypertRemoteService) {
-  constructor(ctx) {
+  constructor(ctx, config = {}) {
     super(ctx, "ompSessionTree");
     __runInitializers(_init, 5, this);
+    __publicField(this, "checkpointEnabled");
+    __publicField(this, "branchSummaryEnabled");
+    __publicField(this, "branchSummaryReserveTokens");
+    this.checkpointEnabled = config.checkpointEnabled ?? false;
+    this.branchSummaryEnabled = config.branchSummaryEnabled ?? false;
+    this.branchSummaryReserveTokens = config.branchSummaryReserveTokens ?? 16384;
   }
-  async [(_a = Service.init, _label_dec = [Remote], _cancelCompaction_dec = [Remote], _move_dec = [Remote], _a)]() {
+  async [(_a = Service.init, _label_dec = [Remote], _cancelCompaction_dec = [Remote], _move_dec = [Remote], _cancelMove_dec = [Remote], _images_dec = [Remote], _features_dec = [Remote], _draft_dec = [Remote], _preview_dec = [Remote], _a)]() {
     this.ctx.effect(() => installBranchView(this.ctx), "omp-session-tree: branch view");
     await this.ctx.sessionProjections.register(treeProjection);
+    registerTreeTools(this.ctx, this.checkpointEnabled);
+  }
+  /** Folded tree for the branch; the compaction engine prices elisions through it. */
+  stateOf(session) {
+    return treeOf(session);
   }
   async label(agent, node, label) {
     const state = treeOf(agent.session);
     if (!state.nodes.some((candidate) => candidate.seq === node)) throw new Error(`omp-session-tree: ${node} is not a tree node`);
-    appendPluginRecord(agent.session, "plugin:omp-tree/label", { node, label });
+    appendPluginRecord2(agent.session, "plugin:omp-tree/label", { node, label });
     return null;
   }
   async cancelCompaction(agent, node) {
@@ -716,33 +1370,50 @@ var _SessionTreeService = class _SessionTreeService extends (_b = TypertRemoteSe
     const at = nodes.indexOf(checkpoint);
     const tail = at >= 0 ? nodes.slice(at + 1) : [];
     const cursor = state.cursor !== checkpoint ? state.cursor : tail.at(-1) ?? shadow.shadowed.at(-1) ?? null;
-    appendPluginRecord(session, "plugin:omp-tree/unshadow", { shadow: shadow.seq, target: cursor });
+    appendPluginRecord2(session, "plugin:omp-tree/unshadow", { shadow: shadow.seq, target: cursor });
     return null;
   }
-  async move(agent, node, branchSummary) {
+  async move(agent, node, branchSummary, customInstructions) {
     try {
       return await agent.runMaintenance(async (signal) => {
         const session = agent.session;
         const state = treeOf(session);
         const target = state.nodes.find((candidate) => candidate.seq === node);
         if (target === void 0) throw new Error(`omp-session-tree: ${node} is not a tree node`);
-        if (!jumpable(session, target)) throw new Error(`omp-session-tree: ${node} is not a safe jump target; pick a user request, a compaction, or an assistant message without tool calls`);
+        if (replacedOf(state).includes(node)) throw new Error(`omp-session-tree: ${node} was replaced by newer content`);
         const checkpoint = target.kind === "compaction" ? checkpointOf(session, node) : null;
-        if (target.kind === "compaction" && checkpoint === null) throw new Error(`omp-session-tree: compaction ${node} has no checkpoint message`);
         const rewind = target.kind === "user" && !target.injected;
-        const leaf = checkpoint ?? (rewind ? target.parent : node);
+        const leaf = target.kind === "compaction" ? checkpoint ?? node : rewind ? target.parent : node;
         let summaryText = null;
-        if (branchSummary) {
-          const messages = abandonedMessages(session, state, leaf);
+        if (branchSummary && this.branchSummaryEnabled) {
+          const events = abandonedEvents(session, state, leaf);
+          const messages = events.flatMap((event) => {
+            const message = session.deriveEventMessage(event);
+            return message === null ? [] : [message];
+          });
           if (messages.length > 0) {
-            const call = await summarize(this.ctx, agent, { messages, instruction: BRANCH_SUMMARY_INSTRUCTION }, SUMMARY_MAX_TOKENS, signal);
-            summaryText = call.summary.filter((block) => block.type === "text").map((block) => block.text).join("\n").trim();
+            const controller = new AbortController();
+            controllers.set(agent, controller);
+            try {
+              const operationSignal = AbortSignal.any([signal, controller.signal]);
+              const call = await summarize(this.ctx, agent, {
+                messages: fitToWindow(this.ctx, agent, messages, this.branchSummaryReserveTokens),
+                instruction: customInstructions?.trim() || BRANCH_SUMMARY_INSTRUCTION
+              }, SUMMARY_MAX_TOKENS, operationSignal);
+              const text = textOfBlocks(call.summary).trim();
+              const files = filesBlock(filesOf(events));
+              if (text !== "") summaryText = `${BRANCH_SUMMARY_PREAMBLE}
+${text}${files === "" ? "" : `
+${files}`}`;
+            } finally {
+              if (controllers.get(agent) === controller) controllers.delete(agent);
+            }
           }
         }
         if (treeOf(session).cursor !== state.cursor) throw new Error("omp-session-tree: the branch moved before the jump could be committed");
-        if (leaf !== state.cursor) appendPluginRecord(session, "plugin:omp-tree/jump", { node: leaf });
+        if (leaf !== state.cursor) appendPluginRecord2(session, "plugin:omp-tree/jump", { node: leaf });
         if (summaryText !== null && summaryText !== "") {
-          session.append("user/message", createUserMessage({
+          session.append("user/message", createUserMessage2({
             content: [{ type: "text", text: `<branch-summary>
 ${summaryText}
 </branch-summary>` }],
@@ -756,14 +1427,65 @@ ${summaryText}
       throw error;
     }
   }
+  async cancelMove(agent) {
+    controllers.get(agent)?.abort();
+    return null;
+  }
+  async images(agent, node) {
+    const session = agent.session;
+    const target = treeOf(session).nodes.find((candidate) => candidate.seq === node);
+    if (target === void 0) throw new Error(`omp-session-tree: ${node} is not a tree node`);
+    return imagesOf(session, node);
+  }
+  async features(agent) {
+    void agent;
+    return { branchSummary: this.branchSummaryEnabled };
+  }
+  async draft(agent, node) {
+    const session = agent.session;
+    const target = treeOf(session).nodes.find((candidate) => candidate.seq === node);
+    if (target === void 0) throw new Error(`omp-session-tree: ${node} is not a tree node`);
+    return userTextOf(session, node);
+  }
+  async preview(agent, node) {
+    const session = agent.session;
+    const target = treeOf(session).nodes.find((candidate) => candidate.seq === node);
+    if (target === void 0) throw new Error(`omp-session-tree: ${node} is not a tree node`);
+    const event = session.eventAt(node);
+    let text = target.preview;
+    if (event !== void 0) {
+      const facts = factsOf(event);
+      if (facts.type === "compaction/summary") {
+        const data = facts.data;
+        const full = typeof data === "object" && data !== null && "summary" in data ? textOfBlocks(data.summary) : "";
+        if (full !== "") text = full;
+      } else {
+        const message = session.deriveEventMessage(event);
+        const full = message === null ? "" : textOfBlocks(message.content);
+        if (full !== "") text = full;
+      }
+    }
+    return { text: text.slice(0, PREVIEW_MAX_CHARS), kind: target.kind };
+  }
 };
 _init = __decoratorStart(_b);
 __decorateElement(_init, 1, "label", _label_dec, _SessionTreeService);
 __decorateElement(_init, 1, "cancelCompaction", _cancelCompaction_dec, _SessionTreeService);
 __decorateElement(_init, 1, "move", _move_dec, _SessionTreeService);
+__decorateElement(_init, 1, "cancelMove", _cancelMove_dec, _SessionTreeService);
+__decorateElement(_init, 1, "images", _images_dec, _SessionTreeService);
+__decorateElement(_init, 1, "features", _features_dec, _SessionTreeService);
+__decorateElement(_init, 1, "draft", _draft_dec, _SessionTreeService);
+__decorateElement(_init, 1, "preview", _preview_dec, _SessionTreeService);
 __decoratorMetadata(_init, _SessionTreeService);
 __name(_SessionTreeService, "SessionTreeService");
-__publicField(_SessionTreeService, "inject", ["sessionProjections", "llm", "sessions"]);
+__publicField(_SessionTreeService, "inject", ["sessionProjections", "llm", "sessions", "tools"]);
+/** OMP's `checkpoint.enabled` and `branchSummary` settings: tools and summarization stay off until config enables them. */
+__publicField(_SessionTreeService, "Config", z.object({
+  checkpointEnabled: z.boolean().default(false),
+  branchSummaryEnabled: z.boolean().default(false),
+  branchSummaryReserveTokens: z.number().default(16384)
+}));
 var SessionTreeService = _SessionTreeService;
 export {
   SessionTreeService as default,

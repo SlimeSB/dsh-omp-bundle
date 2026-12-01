@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { KeyboardEvent, ReactElement, ReactNode } from 'react'
+import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { ColumnBranch, ColumnsPlan, TreeFilter, TreeLayout, TreeRow } from './model.ts'
-import { branchNavOf, columnsOf, filterRows, nearestVisible, nodeMatches, ROW_HEIGHT, treeOf, windowOf } from './model.ts'
+import { branchNavOf, columnsOf, droppedTurnsOf, filterRows, nearestVisible, nodeMatches, rewindTargetsOf, ROW_HEIGHT, treeOf, windowOf } from './model.ts'
 import type { TreeNode, TreeNodeKind } from '@dsh-omp/tree-core'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { jumpTo, labelNode } from './action.ts'
@@ -18,6 +19,7 @@ export interface Messages {
   readonly emptyFilter: string
   readonly emptySearch: string
   readonly hint: string
+  readonly filterDefault: string
   readonly filterAll: string
   readonly filterUser: string
   readonly filterNoTools: string
@@ -27,21 +29,33 @@ export interface Messages {
   readonly kindAssistant: string
   readonly kindTool: string
   readonly kindCompaction: string
+  readonly kindBranchSummary: string
+  readonly kindDeveloper: string
+  readonly kindSystem: string
+  readonly kindModel: string
+  readonly kindLabel: string
   readonly labelPlaceholder: string
   readonly contextSeen: string
   readonly leaf: string
-  readonly activeFirst: string
   readonly currentBranch: string
   readonly jumpTitle: string
   readonly jumpNote: string
+  readonly jumpNotePlain: string
   readonly jumpCancel: string
   readonly jumpCancelCompaction: string
   readonly jumpDirect: string
   readonly jumpSummarize: string
   readonly jumpFork: string
+  readonly cancelMove: string
+  readonly customInstructions: string
   readonly preview: string
+  readonly previewLoading: string
   readonly guide: string
   readonly hintColumns: string
+  readonly rewound: string
+  readonly rewoundTurn: string
+  readonly rewoundTurns: string
+  readonly undo: string
   readonly rewindHere: string
   readonly continueHere: string
   readonly drops: string
@@ -53,18 +67,62 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   }
 }
 
+/** One fork point: where the child branches and what the editor gets back. */
+export interface ForkTarget {
+  readonly seq: number
+  readonly atSeq: number
+  readonly isUser: boolean
+  readonly dropped: number
+}
+
 /** Client-side actions the panel calls without importing the sidebar workspace or question plugins. */
 export interface TreeInjected {
   actions: {
-    fork: (sessionId: SessionId, seq: number) => Promise<void>
+    fork: (sessionId: SessionId, target: ForkTarget) => Promise<void>
     cancelCompaction: (sessionId: SessionId, node: number) => Promise<void>
     restoreImages: (sessionId: SessionId, images: readonly unknown[]) => void
+    preview: (sessionId: SessionId, seq: number) => Promise<{ text: string, kind: string }>
+    features: (sessionId: SessionId) => Promise<{ branchSummary: boolean }>
+    cancelMove: (sessionId: SessionId) => Promise<void>
   }
 }
 
 export type TreeViewProps = PropsRuntime<'sidebar.right.pane.tab'> & PropsLocale<'ompTree'> & InjectFace<TreeInjected>
 
-const FILTERS: readonly TreeFilter[] = ['all', 'user', 'no-tools', 'on-path', 'labeled']
+/** Shared body props: the sidebar pane and the full-page Conversation view differ only in runtime extras. */
+export interface TreePanelProps {
+  readonly sessionId: SessionId
+  readonly useProjection: TreeViewProps['useProjection']
+  readonly inputActions?: TreeViewProps['inputActions']
+  readonly actions: TreeInjected['actions']
+  readonly t: TreeViewProps['t']
+}
+
+const FILTERS: readonly TreeFilter[] = ['default', 'all', 'user', 'no-tools', 'on-path', 'labeled']
+const FILTER_LABEL: Readonly<Record<TreeFilter, keyof Messages>> = {
+  default: 'filterDefault',
+  all: 'filterAll',
+  user: 'filterUser',
+  'no-tools': 'filterNoTools',
+  'on-path': 'filterOnPath',
+  labeled: 'filterLabeled',
+}
+const filterStore = createSnapshotStore<{ mode: TreeFilter }>({ mode: 'default' }, { persist: { name: 'omp-tree:filter' } })
+
+function isTreeFilter(value: unknown): value is TreeFilter {
+  return FILTERS.some(filter => filter === value)
+}
+
+function filterMode(): TreeFilter {
+  const state: unknown = filterStore.getSnapshot()
+  const mode = typeof state === 'object' && state !== null && 'mode' in state ? state.mode : undefined
+  return isTreeFilter(mode) ? mode : 'default'
+}
+
+function setFilter(next: TreeFilter): void {
+  filterStore.set({ mode: isTreeFilter(next) ? next : 'default' })
+}
+
 const GUIDE_PITCH = 14
 
 function kindLabel(kind: TreeNodeKind, t: (key: keyof Messages) => string): string {
@@ -73,11 +131,17 @@ function kindLabel(kind: TreeNodeKind, t: (key: keyof Messages) => string): stri
     case 'assistant': return t('kindAssistant')
     case 'tool': return t('kindTool')
     case 'compaction': return t('kindCompaction')
+    case 'branch-summary': return t('kindBranchSummary')
+    case 'developer': return t('kindDeveloper')
+    case 'system': return t('kindSystem')
+    case 'model': return t('kindModel')
+    case 'label': return t('kindLabel')
   }
 }
 
-/** An injected context names its source, never the user colour. */
+/** An injected context names its source, never the user colour; a branch summary is the jump's own content. */
 function displayKindOf(node: TreeNode, t: (key: keyof Messages) => string): { readonly label: string, readonly kind: string } {
+  if (node.kind === 'branch-summary') return { label: t('kindBranchSummary'), kind: 'branch-summary' }
   return node.source === null
     ? { label: kindLabel(node.kind, t), kind: node.kind }
     : { label: `[${node.source}]`, kind: 'injected' }
@@ -204,19 +268,19 @@ function Columns({ plan, mainSeq, matches, onPick, t }: {
 /** Session header button that opens the tree tab in the right sidebar. */
 export function OpenTreeButton(props: PropsRuntime<'conversation.session.header.actions'> & PropsLocale<'ompTree'> & InjectFace<{ open: () => void }>): ReactElement {
   return (
-    <button type="button" className={css.headerButton} title={props.t('title')} onClick={() => props.open()}>
+    <button type="button" className={css.headerButton} title={props.t('title')} onClick={props.open}>
       {props.t('view')}
     </button>
   )
 }
 
 /** The Session tree: rows, a columns view, a preview of the selection, and a jump dialog. */
-export function TreeView(props: TreeViewProps): ReactElement {
+export function TreePanel(props: TreePanelProps): ReactElement {
   const tree = props.useProjection('ompTree')
-  const [filter, setFilter] = useState<TreeFilter>('all')
+  const filter = useSyncExternalStore(filterStore.subscribe, filterMode)
   const [query, setQuery] = useState('')
   const [view, setView] = useState<'tree' | 'columns'>('tree')
-  const [activeFirst, setActiveFirst] = useState(false)
+  const [branchSummaryEnabled, setBranchSummaryEnabled] = useState(false)
   const [selected, setSelected] = useState<number | null>(null)
   const [pending, setPending] = useState<TreeNode | null>(null)
   const [busy, setBusy] = useState(false)
@@ -226,6 +290,9 @@ export function TreeView(props: TreeViewProps): ReactElement {
   const [viewport, setViewport] = useState(0)
   const [labelFor, setLabelFor] = useState<number | null>(null)
   const [labelText, setLabelText] = useState('')
+  const [instructions, setInstructions] = useState('')
+  const [previewBody, setPreviewBody] = useState<{ seq: number, text: string } | null>(null)
+  const [previewLoading, setPreviewLoading] = useState(false)
   const list = useRef<HTMLDivElement>(null)
   const columnsList = useRef<HTMLDivElement>(null)
   const labelInput = useRef<HTMLInputElement>(null)
@@ -235,19 +302,48 @@ export function TreeView(props: TreeViewProps): ReactElement {
   const keys = useRef<((event: globalThis.KeyboardEvent) => void) | null>(null)
   const jumpRequest = useRef(0)
   const labelRequest = useRef(0)
+  const previewRequest = useRef(0)
   const lastCursor = useRef<number | null>(null)
-  const layout = useMemo(() => (tree === undefined ? null : treeOf(tree, activeFirst)), [tree, activeFirst])
+  const layout = useMemo(() => (tree === undefined ? null : treeOf(tree)), [tree])
   const visible = useMemo(() => (layout === null ? [] : filterRows(layout, filter, query)), [layout, filter, query])
   const current = selected ?? tree?.cursor ?? null
+
+  useEffect(() => {
+    const request = ++previewRequest.current
+    const seq = current
+    if (seq === null) {
+      setPreviewLoading(false)
+      return
+    }
+    setPreviewLoading(true)
+    void props.actions.preview(props.sessionId, seq).then((result) => {
+      if (previewRequest.current !== request) return
+      setPreviewBody({ seq, text: result.text })
+      setPreviewLoading(false)
+    }).catch(() => {
+      if (previewRequest.current === request) setPreviewLoading(false)
+    })
+  }, [current, props.sessionId])
+
+  useEffect(() => {
+    let live = true
+    setBranchSummaryEnabled(false)
+    void props.actions.features(props.sessionId).then((features) => {
+      if (live) setBranchSummaryEnabled(features.branchSummary)
+    }).catch(() => {})
+    return () => { live = false }
+  }, [props.sessionId])
+
   const nodeMap = useMemo(() => new Map((tree?.nodes ?? []).map(node => [node.seq, node])), [tree])
   const mainSeq = useMemo(() => {
     let node = current === null ? undefined : nodeMap.get(current)
     for (let guard = 0; node !== undefined && guard < 100000; guard += 1) {
       if (node.kind === 'assistant' || (node.kind === 'user' && !node.injected)) return node.seq
-      node = node.parent === null ? undefined : nodeMap.get(node.parent)
+      const parent = layout?.parents.get(node.seq) ?? node.parent
+      node = parent === null ? undefined : nodeMap.get(parent)
     }
     return current
-  }, [nodeMap, current])
+  }, [nodeMap, current, layout])
   const plan = useMemo(() => (tree === undefined ? null : columnsOf(tree, mainSeq)), [tree, mainSeq])
   const cursor = tree?.cursor ?? null
   const index = visible.findIndex(row => row.node.seq === current)
@@ -295,7 +391,7 @@ export function TreeView(props: TreeViewProps): ReactElement {
 
   useEffect(() => { if (labelFor !== null) labelInput.current?.focus() }, [labelFor])
 
-  useEffect(() => { if (pending !== null) dialog.current?.querySelector('button')?.focus() }, [pending])
+  useEffect(() => { if (pending !== null) dialog.current?.querySelector('textarea')?.focus() }, [pending])
 
   useEffect(() => {
     if (view !== 'columns') return
@@ -321,11 +417,10 @@ export function TreeView(props: TreeViewProps): ReactElement {
 
   const requestJump = (node: TreeNode): void => {
     setSelected(node.seq)
-    if (node.kind !== 'tool' && !(node.kind === 'user' && node.injected)) {
-      jumpRequest.current += 1
-      setError(null)
-      setPending(node)
-    }
+    jumpRequest.current += 1
+    setError(null)
+    setInstructions('')
+    setPending(node)
   }
 
   const cancelJump = (): void => {
@@ -340,7 +435,7 @@ export function TreeView(props: TreeViewProps): ReactElement {
     setBusy(true)
     setError(null)
     try {
-      const result = await jumpTo(props.sessionId, node.seq, summarize)
+      const result = await jumpTo(props.sessionId, node.seq, summarize, summarize ? instructions.trim() || undefined : undefined)
       if (jumpRequest.current !== request) return
       if (result.draft !== null) props.inputActions?.setDraft(result.draft)
       if (result.images.length > 0) props.actions.restoreImages(props.sessionId, result.images)
@@ -365,6 +460,15 @@ export function TreeView(props: TreeViewProps): ReactElement {
     } finally {
       setBusy(false)
     }
+  }
+
+  const cancelMove = (): void => {
+    if (!busy) return
+    jumpRequest.current += 1
+    setBusy(false)
+    void props.actions.cancelMove(props.sessionId).catch((cause: unknown) => {
+      setError(cause instanceof Error ? cause.message : String(cause))
+    })
   }
 
   const onDialogKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
@@ -440,7 +544,15 @@ export function TreeView(props: TreeViewProps): ReactElement {
     setForkBusy(true)
     setError(null)
     try {
-      await props.actions.fork(props.sessionId, pending.seq)
+      const target = tree === undefined ? undefined : rewindTargetsOf(tree).find(candidate => candidate.seq === pending.seq)
+      const isUser = pending.kind === 'user' && !pending.injected
+      const atSeq = isUser ? Math.max(0, pending.seq - 1) : target?.lastSeq ?? pending.seq
+      await props.actions.fork(props.sessionId, {
+        seq: pending.seq,
+        atSeq,
+        isUser,
+        dropped: tree === undefined ? 0 : droppedTurnsOf(tree, atSeq),
+      })
       setPending(null)
     } catch (cause: unknown) {
       setError(cause instanceof Error ? cause.message : String(cause))
@@ -474,11 +586,12 @@ export function TreeView(props: TreeViewProps): ReactElement {
   }
 
   const cycleSibling = (step: number): void => {
-    if (mainSeq === null) return
-    const anchor = nodeMap.get(mainSeq)
-    if (anchor === undefined) return
-    const siblings = (tree?.nodes ?? []).filter(node => node.parent === anchor.parent)
-    const at = siblings.findIndex(node => node.seq === anchor.seq)
+    if (mainSeq === null || layout === null) return
+    const parent = layout.parents.get(mainSeq) ?? null
+    const siblings = layout.rows
+      .map(row => row.node)
+      .filter(node => (layout.parents.get(node.seq) ?? null) === parent)
+    const at = siblings.findIndex(node => node.seq === mainSeq)
     if (siblings.length <= 1 || at < 0) {
       stepUserTurn(step)
       return
@@ -510,7 +623,7 @@ export function TreeView(props: TreeViewProps): ReactElement {
         cancelJump()
       } else if (event.key === 'Enter') {
         event.preventDefault()
-        void confirmJump(event.shiftKey)
+        void confirmJump(event.shiftKey && branchSummaryEnabled)
       }
       return
     }
@@ -523,7 +636,8 @@ export function TreeView(props: TreeViewProps): ReactElement {
       const key = event.key.toLowerCase()
       if (key === 'arrowup') moveTurn(-1)
       else if (key === 'arrowdown') moveTurn(1)
-      else if (key === 'a' || key === 'd') setFilter('all')
+      else if (key === 'd') setFilter('default')
+      else if (key === 'a') setFilter('all')
       else if (key === 't') setFilter('no-tools')
       else if (key === 'u') setFilter('user')
       else if (key === 'l') setFilter('labeled')
@@ -615,8 +729,7 @@ export function TreeView(props: TreeViewProps): ReactElement {
         return
       case 'Enter':
         event.preventDefault()
-        if (!event.shiftKey) confirm()
-        else confirm()
+        confirm()
         return
       case 'Escape':
         event.preventDefault()
@@ -688,7 +801,7 @@ export function TreeView(props: TreeViewProps): ReactElement {
           }}
         />
         <div className={css.filters} role="group">
-          {FILTERS.map((value) => (
+          {FILTERS.map(value => (
             <button
               key={value}
               type="button"
@@ -696,17 +809,9 @@ export function TreeView(props: TreeViewProps): ReactElement {
               data-on={filter === value ? 'true' : 'false'}
               onClick={() => setFilter(value)}
             >
-              {props.t(value === 'all' ? 'filterAll' : value === 'user' ? 'filterUser' : value === 'no-tools' ? 'filterNoTools' : value === 'labeled' ? 'filterLabeled' : 'filterOnPath')}
+              {props.t(FILTER_LABEL[value])}
             </button>
           ))}
-          <button
-            type="button"
-            className={css.filter}
-            data-on={activeFirst ? 'true' : 'false'}
-            onClick={() => setActiveFirst(value => !value)}
-          >
-            {props.t('activeFirst')}
-          </button>
         </div>
       </header>
       {view === 'columns'
@@ -777,9 +882,10 @@ export function TreeView(props: TreeViewProps): ReactElement {
                   {activeKind?.label ?? props.t('preview')}
                 </span>
                 {activeNode?.label === null || activeNode === null ? null : <span className={css.labelChip}>[{activeNode.label}]</span>}
+                {previewLoading ? <span className={css.previewNote}>{props.t('previewLoading')}</span> : null}
                 {caption === null ? null : <span className={css.caption}>{`${caption} · ${props.t('drops')} ${drops}`}</span>}
               </div>
-              <div className={css.previewText}>{activeNode?.preview ?? ''}</div>
+              <pre className={css.previewText}>{previewBody !== null && previewBody.seq === current ? previewBody.text : activeNode?.preview ?? ''}</pre>
             </>
           )
           : (
@@ -815,13 +921,29 @@ export function TreeView(props: TreeViewProps): ReactElement {
               <span className={css.kind} data-kind={pendingKind?.kind}>{pendingKind?.label}</span>
               <span className={css.dialogText}>{pending.preview}</span>
             </div>
-            <div className={css.dialogNote}>{props.t('jumpNote')}</div>
+            <div className={css.dialogNote}>{props.t(branchSummaryEnabled ? 'jumpNote' : 'jumpNotePlain')}</div>
+            {branchSummaryEnabled ? (
+              <textarea
+                className={css.dialogInput}
+                rows={2}
+                value={instructions}
+                placeholder={props.t('customInstructions')}
+                onChange={(event) => setInstructions(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key !== 'Enter' || event.nativeEvent.isComposing) return
+                  event.preventDefault()
+                  event.stopPropagation()
+                  void confirmJump(event.shiftKey && branchSummaryEnabled)
+                }}
+              />
+            ) : null}
             {error === null ? null : <div className={css.error} role="alert">{error}</div>}
             <div className={css.dialogActions}>
               <button type="button" className={css.dialogButton} disabled={busy} onClick={cancelJump}>{props.t('jumpCancel')}</button>
+              {busy ? <button type="button" className={css.dialogButton} onClick={cancelMove}>{props.t('cancelMove')}</button> : null}
               {pending.kind === 'compaction' ? <button type="button" className={css.dialogButton} disabled={busy} onClick={() => void cancelCompaction()}>{props.t('jumpCancelCompaction')}</button> : null}
               <button type="button" className={css.dialogButton} disabled={forkBusy} onClick={() => void fork()}>{props.t('jumpFork')}</button>
-              <button type="button" className={css.dialogButton} disabled={busy} onClick={() => void confirmJump(true)}>{props.t('jumpSummarize')}</button>
+              {branchSummaryEnabled ? <button type="button" className={css.dialogButton} disabled={busy} onClick={() => void confirmJump(branchSummaryEnabled)}>{props.t('jumpSummarize')}</button> : null}
               <button type="button" className={css.dialogButton} data-primary="true" disabled={busy} onClick={() => void confirmJump(false)}>{props.t('jumpDirect')}</button>
             </div>
           </div>
@@ -829,4 +951,9 @@ export function TreeView(props: TreeViewProps): ReactElement {
       )}
     </div>
   )
+}
+
+/** Right-sidebar pane adapter. */
+export function TreeView(props: TreeViewProps): ReactElement {
+  return <TreePanel sessionId={props.sessionId} useProjection={props.useProjection} inputActions={props.inputActions} actions={props.actions} t={props.t} />
 }
