@@ -12,24 +12,19 @@
 
 ## 安装
 
-插件依赖 Web 界面，需安装到 `web` 或基于 `web` 模板创建的 profile 中（请使用 `file:`，`link:` 不会解析子依赖）：
+插件依赖 Web 界面，需安装到 `web` 或基于 `web` 模板创建的 profile 中。以下命令在仓库根目录执行；`lib/` 已提交，无需构建：
 
 ```bash
-dsh plugin --profile web add file:/path/to/dsh-omp-bundle
+pnpm install
+dsh plugin --profile web add link:.
 dsh web
 ```
 
-发布到 npm 后也可用包名安装：
-
-```bash
-dsh plugin --profile web add dsh-omp-bundle
-```
-
-如需单独隔离测试，可先基于 `web` 模板创建自定义 profile 再安装：
+建议基于 `web` 模板创建自定义 profile 再安装：
 
 ```bash
 dsh ompbundle --from-default-profile web --dump-config
-dsh plugin --profile ompbundle add file:/path/to/dsh-omp-bundle
+dsh plugin --profile ompbundle add link:.
 dsh ompbundle
 ```
 
@@ -47,7 +42,7 @@ dsh ompbundle
 - 原有内置预设（标准、PTC 等）未作改动，仍使用 `dsh` 自身的压缩与剪枝后端。
 - 跳转到其他节点与触发压缩均需模型处于空闲（`idle`）状态，生成过程中无法插队。
 - 卸载插件后用原生 `dsh` 打开曾跳转或压缩过的会话，由于不再解析 `plugin:omp-tree/*` 记录，界面与模型上下文都会重新看到被弃用或遮蔽的历史记录（原日志文件不会损坏）。
-- `presets.patch.yml` 由当前版本的 `dsh` 预设模板生成。升级 `dsh` 后需重新生成；因 `file:` 安装为拷贝快照，本地修改或重新构建后需重跑一次 `dsh plugin ... add`。
+- `presets.patch.yml` 由当前版本的 `dsh` 预设模板生成。升级 `dsh` 后需重新生成；`link:` 安装指向源码目录，重新构建后重启 `dsh` 生效，移动或重命名目录后需重新执行 `dsh plugin ... add`。
 
 ## 开发
 
