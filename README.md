@@ -19,6 +19,12 @@ dsh plugin --profile web add file:/path/to/dsh-omp-bundle
 dsh web
 ```
 
+发布到 npm 后也可用包名安装：
+
+```bash
+dsh plugin --profile web add dsh-omp-bundle
+```
+
 如需单独隔离测试，可先基于 `web` 模板创建自定义 profile 再安装：
 
 ```bash
@@ -47,9 +53,15 @@ dsh ompbundle
 
 仓库内已包含 `lib/` 构建产物，直接安装无需编译。本地修改时常用命令：
 
-- `pnpm build`：重新打包宿主与客户端产物到 `lib/`（借用同级目录 `../deepseek-harness` 下的 `esbuild`）
-- `pnpm run link:harness`、`pnpm run check`：链接 `@deepseek-ai/*` 类型并运行宿主与客户端 `tsc` 检查
+- `pnpm install`：安装 `esbuild`、`typescript` 与宿主 `@deepseek-ai/*` 类型
+- `pnpm build`：重新打包宿主与客户端产物到 `lib/`
+- `pnpm run check`：运行宿主与客户端 `tsc` 检查
+- `pnpm test`：构建后运行 `tests/` 的 node:test 套件（树折叠、压缩阈值、tool-history 契约）
+- `pnpm pack:all`：构建后打包三个实现包与根载体包
+- `pnpm publish:all`：构建后按顺序发布三个实现包与根载体包
 - `pnpm run gen:presets`：从本机已安装的 `dsh` 重新生成 `presets.patch.yml`
+
+发布形态：`@dsh-omp/session-tree`、`@dsh-omp/tab-complete`、`@dsh-omp/tree-compaction` 是独立包；根包 `dsh-omp-bundle` 只带两个 patch 与 README，通过 `workspace:^` 依赖它们。发布后可用 `dsh plugin --profile web add dsh-omp-bundle` 安装。
 
 ## 许可
 

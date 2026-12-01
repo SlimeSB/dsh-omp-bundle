@@ -234,8 +234,7 @@
 
 .kind[data-kind='developer'],
 .kind[data-kind='system'],
-.kind[data-kind='model'],
-.kind[data-kind='label'] {
+.kind[data-kind='model'] {
   color: var(--dsw-alias-label-tertiary);
   font-weight: 500;
 }
@@ -365,8 +364,7 @@
 
 .turnKind[data-kind='developer'],
 .turnKind[data-kind='system'],
-.turnKind[data-kind='model'],
-.turnKind[data-kind='label'] {
+.turnKind[data-kind='model'] {
   color: var(--dsw-alias-label-tertiary);
   font-weight: 500;
 }

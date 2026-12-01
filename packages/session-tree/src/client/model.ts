@@ -43,7 +43,7 @@ export interface ColumnsPlan {
 export type TreeFilter = 'default' | 'all' | 'user' | 'no-tools' | 'on-path' | 'labeled'
 
 /** Mechanics rows, not entries; hidden by the default filter. */
-const BOOKKEEPING: ReadonlySet<string> = new Set(['system', 'model', 'label'])
+const BOOKKEEPING: ReadonlySet<string> = new Set(['system', 'model'])
 
 export const ROW_HEIGHT = 26
 const OVERSCAN = 6

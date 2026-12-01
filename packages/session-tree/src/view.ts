@@ -6,7 +6,7 @@ import type {
 import { freezeMessage } from '@deepseek-ai/dsh-llm'
 import type { Message, ToolHistory, ToolSchema } from '@deepseek-ai/dsh-llm'
 import { deepFreeze } from '@deepseek-ai/dsh-util-values'
-import { applyEvent, elideMessage, elisionsOf, EMPTY_TREE, factsOf, keepRanges, onBranch } from '@dsh-omp/tree-core'
+import { applyEvent, branchVisibility, elideMessage, elisionsOf, EMPTY_TREE, factsOf, onBranch } from '@dsh-omp/tree-core'
 import type { TreeElision, TreeState } from '@dsh-omp/tree-core'
 
 interface BranchView {
@@ -183,15 +183,12 @@ function viewOf(session: Session): BranchView | undefined {
   const key = `${session.seq}:${state.cursor}:${state.unshadows.join(',')}`
   const cached = viewCaches.get(session)
   if (cached?.key === key) return cached.view
-  const cancelled = new Set(state.unshadows)
-  const ranges = keepRanges(state)
-  const replay = new Set(state.shadows
-    .filter(shadow => !cancelled.has(shadow.seq) && onBranch(ranges, shadow.atSeq))
-    .map(shadow => shadow.seq))
-  const skip = new Set(state.shadows.filter(shadow => cancelled.has(shadow.seq)).map(shadow => shadow.atSeq))
+  const visibility = branchVisibility(state)
+  const replay = new Set(visibility.shadows.map(shadow => shadow.seq))
+  const skip = new Set(state.shadows.filter(shadow => visibility.cancelled.has(shadow.seq)).map(shadow => shadow.atSeq))
   const events: SessionEvent[] = []
   for (let at = 0; at < session.seq; at += 1) {
-    if (!onBranch(ranges, at) && !replay.has(at)) continue
+    if (!onBranch(visibility.ranges, at) && !replay.has(at)) continue
     const event = session.eventAt(at as SessionSeq)
     if (event !== undefined) events.push(event)
   }
@@ -200,17 +197,22 @@ function viewOf(session: Session): BranchView | undefined {
   return view
 }
 
-const ownKeys = ['surface', 'deriveMessages', 'requestHeader', 'requestContext', 'toolHistory'] as const
+const installed = new WeakMap<Session, ReadonlyMap<string, PropertyDescriptor>>()
 
 /** Own-property patches leave the prototype native, so other plugins' sessions keep their behaviour. */
 function patchSession(session: Session): void {
-  Object.defineProperty(session, 'surface', {
+  const descriptors = new Map<string, PropertyDescriptor>()
+  const install = (key: string, descriptor: PropertyDescriptor): void => {
+    Object.defineProperty(session, key, descriptor)
+    descriptors.set(key, descriptor)
+  }
+  install('surface', {
     configurable: true,
     get(this: Session) {
       return viewOf(this)?.surface ?? realSurfaceOf(this)
     },
   })
-  Object.defineProperty(session, 'deriveMessages', {
+  install('deriveMessages', {
     configurable: true,
     writable: true,
     value(this: Session) {
@@ -218,7 +220,7 @@ function patchSession(session: Session): void {
       return view === undefined ? prototypeDeriveMessages.call(this) : [...view.messages]
     },
   })
-  Object.defineProperty(session, 'requestHeader', {
+  install('requestHeader', {
     configurable: true,
     writable: true,
     value(this: Session) {
@@ -226,7 +228,7 @@ function patchSession(session: Session): void {
       return view?.header ?? prototypeRequestHeader.call(this)
     },
   })
-  Object.defineProperty(session, 'requestContext', {
+  install('requestContext', {
     configurable: true,
     writable: true,
     value(this: Session) {
@@ -234,7 +236,7 @@ function patchSession(session: Session): void {
       return view === undefined ? prototypeRequestContext.call(this) : view.context
     },
   })
-  Object.defineProperty(session, 'toolHistory', {
+  install('toolHistory', {
     configurable: true,
     writable: true,
     value(this: Session) {
@@ -242,6 +244,7 @@ function patchSession(session: Session): void {
       return view === undefined ? prototypeToolHistory.call(this) : view.toolHistory
     },
   })
+  installed.set(session, descriptors)
 }
 
 /** Take over the branch view on live sessions only; the returned disposer restores them. */
@@ -254,20 +257,36 @@ export function installBranchView(ctx: Context): () => void {
   }
   const unpatch = (session: Session): void => {
     if (!patched.delete(session)) return
-    for (const key of ownKeys) Reflect.deleteProperty(session, key)
+    const descriptors = installed.get(session)
+    if (descriptors === undefined) return
+    for (const [key, ours] of descriptors) {
+      const current = Object.getOwnPropertyDescriptor(session, key)
+      if (current === undefined) continue
+      if (current.get !== ours.get || current.set !== ours.set || current.value !== ours.value) continue
+      Reflect.deleteProperty(session, key)
+    }
+    installed.delete(session)
   }
   for (const session of ctx.sessions.list()) patch(session)
   const offCreated = ctx.on('session/created', patch)
   const offDisposed = ctx.on('session/disposed', unpatch)
   // The agent loop reads `surface` before `session/created`, so `prepare` hands it out patched.
-  const prepare = ctx.sessions.prepare.bind(ctx.sessions)
-  ctx.sessions.prepare = ((...args: Parameters<typeof prepare>) => {
-    const session = prepare(...args)
-    patchSession(session)
+  const hadOwnPrepare = Object.hasOwn(ctx.sessions, 'prepare')
+  const prepare = ctx.sessions.prepare
+  const prepareBound = prepare.bind(ctx.sessions)
+  let live = true
+  const wrapper = ((...args: Parameters<typeof prepare>) => {
+    const session = prepareBound(...args)
+    if (live) patch(session)
     return session
   }) as typeof prepare
+  ctx.sessions.prepare = wrapper
   return () => {
-    ctx.sessions.prepare = prepare
+    live = false
+    if (ctx.sessions.prepare === wrapper) {
+      if (hadOwnPrepare) ctx.sessions.prepare = prepare
+      else Reflect.deleteProperty(ctx.sessions, 'prepare')
+    }
     offCreated()
     offDisposed()
     for (const session of [...patched]) unpatch(session)
@@ -275,7 +294,7 @@ export function installBranchView(ctx: Context): () => void {
 }
 
 /** Copied from @deepseek-ai/dsh-session/src/tool-history.ts so it can fold one branch's events. */
-class BranchToolHistory {
+export class BranchToolHistory {
   private readonly headers = new Map<SessionSeq, readonly ToolSchema[]>()
   private declared = new Map<string, ToolSchema>()
   private active: readonly ToolSchema[] = []

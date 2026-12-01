@@ -648,6 +648,61 @@ function planShake(ctx, session, state, options) {
 }
 __name(planShake, "planShake");
 
+// packages/tree-compaction/src/thresholds.ts
+var DEFAULT_RESERVE_TOKENS = 16384;
+var THRESHOLD_CEILING_TOKENS = 69e4;
+function effectiveReserveTokens(contextWindow, reserveTokens) {
+  return Math.max(Math.floor(contextWindow * 0.15), reserveTokens > 0 ? reserveTokens : DEFAULT_RESERVE_TOKENS);
+}
+__name(effectiveReserveTokens, "effectiveReserveTokens");
+function promptBudgetTokens(contextWindow, reserveTokens) {
+  const proportional = Math.max(1, Math.floor(contextWindow * 0.15));
+  const reserve = effectiveReserveTokens(contextWindow, reserveTokens);
+  const headroom = reserveTokens <= 0 && reserve >= contextWindow - proportional || reserve >= contextWindow ? proportional : reserve;
+  return Math.max(0, Math.min(contextWindow - 1, contextWindow - headroom));
+}
+__name(promptBudgetTokens, "promptBudgetTokens");
+function modelThresholdOf(entry) {
+  if (typeof entry === "number") {
+    return Number.isSafeInteger(entry) && entry > 0 ? { kind: "base", tokens: entry } : null;
+  }
+  if (typeof entry !== "string") return null;
+  const text = entry.trim();
+  const fixed = /^f(\d+)$/iu.exec(text);
+  if (fixed !== null) {
+    const tokens = Number(fixed[1]);
+    return Number.isSafeInteger(tokens) && tokens > 0 ? { kind: "fixed", tokens } : null;
+  }
+  const percent = /^(\d+(?:\.\d+)?)%$/u.exec(text);
+  const value = percent === null ? Number.NaN : Number(percent[1]);
+  return value > 0 && value <= 100 ? { kind: "percent", percent: value } : null;
+}
+__name(modelThresholdOf, "modelThresholdOf");
+function matchModelThreshold(table, selector) {
+  if (Object.hasOwn(table, selector)) return table[selector];
+  let best;
+  for (const key of Object.keys(table)) {
+    if (!key.endsWith("*") || !selector.startsWith(key.slice(0, -1))) continue;
+    if (best === void 0 || key.length > best.length) best = key;
+  }
+  return best === void 0 ? void 0 : table[best];
+}
+__name(matchModelThreshold, "matchModelThreshold");
+function resolveThresholdTokens(contextWindow, config) {
+  if (config.thresholdTokens > 0) {
+    return config.thresholdTokens >= contextWindow ? promptBudgetTokens(contextWindow, config.reserveTokens) : Math.max(1, Math.min(contextWindow - 1, config.thresholdTokens));
+  }
+  const base = config.baseWindowTokens !== void 0 && Number.isFinite(config.baseWindowTokens) && config.baseWindowTokens > 0 ? Math.min(contextWindow, config.baseWindowTokens) : void 0;
+  const window = base ?? contextWindow;
+  if (config.thresholdPercent > 0) {
+    const percent = Math.min(99, Math.max(1, config.thresholdPercent));
+    return Math.max(1, Math.floor(window * percent / 100));
+  }
+  const budget = promptBudgetTokens(window, config.reserveTokens);
+  return Math.max(1, base !== void 0 ? budget : Math.min(budget, THRESHOLD_CEILING_TOKENS));
+}
+__name(resolveThresholdTokens, "resolveThresholdTokens");
+
 // packages/tree-compaction/src/supersede.ts
 var SUPERSEDED_NOTICE = "[Superseded by a newer read of this file]";
 function recordOf(value) {
@@ -755,11 +810,9 @@ __name(planSupersede, "planSupersede");
 
 // packages/tree-compaction/src/engine.ts
 var SUMMARY_MAX_TOKENS = 16384;
-var DEFAULT_RESERVE_TOKENS = 16384;
 var MAX_OVERFLOW_RETRIES = 1;
 var SHORT_SUMMARY_MAX_TOKENS = 512;
 var COMPACTION_RECOVERY_BAND = 0.8;
-var THRESHOLD_CEILING_TOKENS = 69e4;
 var SUPERSEDE_CACHE_WARM_SUFFIX_TOKENS = 8e3;
 var SUPERSEDE_COLD_CACHE_MS = 90 * 6e4;
 function isSettings(config) {
@@ -767,57 +820,6 @@ function isSettings(config) {
   return fields.length > 0 && fields.every((field) => typeof field === "object" && field !== null && "get" in field && typeof field.get === "function");
 }
 __name(isSettings, "isSettings");
-function effectiveReserveTokens(contextWindow, reserveTokens) {
-  return Math.max(Math.floor(contextWindow * 0.15), reserveTokens > 0 ? reserveTokens : DEFAULT_RESERVE_TOKENS);
-}
-__name(effectiveReserveTokens, "effectiveReserveTokens");
-function promptBudgetTokens(contextWindow, reserveTokens) {
-  const proportional = Math.max(1, Math.floor(contextWindow * 0.15));
-  const reserve = effectiveReserveTokens(contextWindow, reserveTokens);
-  const headroom = reserveTokens <= 0 && reserve >= contextWindow - proportional || reserve >= contextWindow ? proportional : reserve;
-  return Math.max(0, Math.min(contextWindow - 1, contextWindow - headroom));
-}
-__name(promptBudgetTokens, "promptBudgetTokens");
-function modelThresholdOf(entry) {
-  if (typeof entry === "number") {
-    return Number.isSafeInteger(entry) && entry > 0 ? { kind: "base", tokens: entry } : null;
-  }
-  if (typeof entry !== "string") return null;
-  const text = entry.trim();
-  const fixed = /^f(\d+)$/iu.exec(text);
-  if (fixed !== null) {
-    const tokens = Number(fixed[1]);
-    return Number.isSafeInteger(tokens) && tokens > 0 ? { kind: "fixed", tokens } : null;
-  }
-  const percent = /^(\d+(?:\.\d+)?)%$/u.exec(text);
-  const value = percent === null ? Number.NaN : Number(percent[1]);
-  return value > 0 && value <= 100 ? { kind: "percent", percent: value } : null;
-}
-__name(modelThresholdOf, "modelThresholdOf");
-function matchModelThreshold(table, selector) {
-  if (Object.hasOwn(table, selector)) return table[selector];
-  let best;
-  for (const key of Object.keys(table)) {
-    if (!key.endsWith("*") || !selector.startsWith(key.slice(0, -1))) continue;
-    if (best === void 0 || key.length > best.length) best = key;
-  }
-  return best === void 0 ? void 0 : table[best];
-}
-__name(matchModelThreshold, "matchModelThreshold");
-function resolveThresholdTokens(contextWindow, config) {
-  if (config.thresholdTokens > 0) {
-    return config.thresholdTokens >= contextWindow ? promptBudgetTokens(contextWindow, config.reserveTokens) : Math.max(1, Math.min(contextWindow - 1, config.thresholdTokens));
-  }
-  const base = config.baseWindowTokens !== void 0 && Number.isFinite(config.baseWindowTokens) && config.baseWindowTokens > 0 ? Math.min(contextWindow, config.baseWindowTokens) : void 0;
-  const window = base ?? contextWindow;
-  if (config.thresholdPercent > 0) {
-    const percent = Math.min(99, Math.max(1, config.thresholdPercent));
-    return Math.max(1, Math.floor(window * percent / 100));
-  }
-  const budget = promptBudgetTokens(window, config.reserveTokens);
-  return Math.max(1, base !== void 0 ? budget : Math.min(budget, THRESHOLD_CEILING_TOKENS));
-}
-__name(resolveThresholdTokens, "resolveThresholdTokens");
 var TreeCompactionEngine = class _TreeCompactionEngine extends CompactionEngine {
   static {
     __name(this, "TreeCompactionEngine");
@@ -860,6 +862,7 @@ var TreeCompactionEngine = class _TreeCompactionEngine extends CompactionEngine 
     });
     ctx.on("agent/created", ({ agent }) => {
       this.clearIdle(agent);
+      return void 0;
     });
     ctx.on("agent/disposed", ({ agent }) => {
       this.clearIdle(agent);
@@ -1001,7 +1004,11 @@ var TreeCompactionEngine = class _TreeCompactionEngine extends CompactionEngine 
         }
       });
     } catch (error) {
-      throw new ManualCompactionError("busy", "manual compaction requires an idle agent with no waking queued work", { cause: error });
+      if (error instanceof ManualCompactionError) throw error;
+      if (error instanceof Error && error.message.includes("already has active work")) {
+        throw new ManualCompactionError("busy", "manual compaction requires an idle agent with no waking queued work", { cause: error });
+      }
+      throw error;
     }
   }
   /** A delay proven useful only when the agent settles idle above the configured budget. */

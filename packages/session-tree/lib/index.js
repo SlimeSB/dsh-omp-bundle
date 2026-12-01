@@ -207,10 +207,6 @@ function previewOf(event, calls = {}) {
     const text = snippet(textOf(message?.["content"]));
     return text === "" ? "(no content)" : text;
   }
-  if (facts.type === "plugin:omp-tree/label") {
-    const label = asRecord(facts.data)?.["label"];
-    return typeof label === "string" && label !== "" ? `[label: ${label}]` : "[label: (cleared)]";
-  }
   return "";
 }
 __name(previewOf, "previewOf");
@@ -303,17 +299,11 @@ function applyEvent(state, event) {
   }
   const label = labelOf(event);
   if (label !== null) {
-    if (!state.nodes.some((node) => node.seq === label.node)) return state;
+    const target = state.nodes.find((node) => node.seq === label.node);
+    if (target === void 0) return state;
     const value = label.label === "" ? null : label.label;
-    const preview2 = previewOf(event, state.calls);
-    return {
-      ...state,
-      nodes: [
-        ...state.nodes.map((node) => node.seq === label.node ? { ...node, label: value } : node),
-        { seq: facts.seq, parent: state.cursor, kind: "label", preview: preview2, injected: false, source: null, label: null }
-      ],
-      cursor: facts.seq
-    };
+    if (target.label === value) return state;
+    return { ...state, nodes: state.nodes.map((node) => node.seq === label.node ? { ...node, label: value } : node) };
   }
   if (facts.type === "plugin:omp-tree/shadow") {
     const data = asRecord(facts.data);
@@ -423,19 +413,31 @@ function onBranch(ranges, seq) {
   return ranges.some((range) => seq >= range.start && seq <= range.end);
 }
 __name(onBranch, "onBranch");
+function branchVisibility(state) {
+  const ranges = keepRanges(state);
+  const cancelled = new Set(state.unshadows);
+  const shadows = state.shadows.filter((shadow) => !cancelled.has(shadow.seq) && onBranch(ranges, shadow.atSeq));
+  const hidden = /* @__PURE__ */ new Set();
+  for (const shadow of shadows) for (const seq of shadow.shadowed) hidden.add(seq);
+  return { ranges, cancelled, replaced: replacedSetOf(state, ranges), hidden, shadows };
+}
+__name(branchVisibility, "branchVisibility");
+function replacedSetOf(state, ranges) {
+  const hidden = /* @__PURE__ */ new Set();
+  for (const replacement of state.replacements) {
+    if (!onBranch(ranges, replacement.seq)) continue;
+    for (let seq = replacement.start; seq <= replacement.end; seq += 1) hidden.add(seq);
+  }
+  return hidden;
+}
+__name(replacedSetOf, "replacedSetOf");
 function elisionsOf(state) {
   const ranges = keepRanges(state);
   return state.elisions.filter((elision) => onBranch(ranges, elision.seq));
 }
 __name(elisionsOf, "elisionsOf");
 function replacedOf(state) {
-  const ranges = keepRanges(state);
-  const hidden = /* @__PURE__ */ new Set();
-  for (const replacement of state.replacements) {
-    if (!onBranch(ranges, replacement.seq)) continue;
-    for (let seq = replacement.start; seq <= replacement.end; seq += 1) hidden.add(seq);
-  }
-  return [...hidden].sort((left, right) => left - right);
+  return [...replacedSetOf(state, keepRanges(state))].sort((left, right) => left - right);
 }
 __name(replacedOf, "replacedOf");
 
@@ -882,13 +884,12 @@ function viewOf(session) {
   const key = `${session.seq}:${state.cursor}:${state.unshadows.join(",")}`;
   const cached = viewCaches.get(session);
   if (cached?.key === key) return cached.view;
-  const cancelled = new Set(state.unshadows);
-  const ranges = keepRanges(state);
-  const replay = new Set(state.shadows.filter((shadow) => !cancelled.has(shadow.seq) && onBranch(ranges, shadow.atSeq)).map((shadow) => shadow.seq));
-  const skip = new Set(state.shadows.filter((shadow) => cancelled.has(shadow.seq)).map((shadow) => shadow.atSeq));
+  const visibility = branchVisibility(state);
+  const replay = new Set(visibility.shadows.map((shadow) => shadow.seq));
+  const skip = new Set(state.shadows.filter((shadow) => visibility.cancelled.has(shadow.seq)).map((shadow) => shadow.atSeq));
   const events = [];
   for (let at = 0; at < session.seq; at += 1) {
-    if (!onBranch(ranges, at) && !replay.has(at)) continue;
+    if (!onBranch(visibility.ranges, at) && !replay.has(at)) continue;
     const event = session.eventAt(at);
     if (event !== void 0) events.push(event);
   }
@@ -897,15 +898,20 @@ function viewOf(session) {
   return view;
 }
 __name(viewOf, "viewOf");
-var ownKeys = ["surface", "deriveMessages", "requestHeader", "requestContext", "toolHistory"];
+var installed = /* @__PURE__ */ new WeakMap();
 function patchSession(session) {
-  Object.defineProperty(session, "surface", {
+  const descriptors = /* @__PURE__ */ new Map();
+  const install = /* @__PURE__ */ __name((key, descriptor) => {
+    Object.defineProperty(session, key, descriptor);
+    descriptors.set(key, descriptor);
+  }, "install");
+  install("surface", {
     configurable: true,
     get() {
       return viewOf(this)?.surface ?? realSurfaceOf(this);
     }
   });
-  Object.defineProperty(session, "deriveMessages", {
+  install("deriveMessages", {
     configurable: true,
     writable: true,
     value() {
@@ -913,7 +919,7 @@ function patchSession(session) {
       return view === void 0 ? prototypeDeriveMessages.call(this) : [...view.messages];
     }
   });
-  Object.defineProperty(session, "requestHeader", {
+  install("requestHeader", {
     configurable: true,
     writable: true,
     value() {
@@ -921,7 +927,7 @@ function patchSession(session) {
       return view?.header ?? prototypeRequestHeader.call(this);
     }
   });
-  Object.defineProperty(session, "requestContext", {
+  install("requestContext", {
     configurable: true,
     writable: true,
     value() {
@@ -929,7 +935,7 @@ function patchSession(session) {
       return view === void 0 ? prototypeRequestContext.call(this) : view.context;
     }
   });
-  Object.defineProperty(session, "toolHistory", {
+  install("toolHistory", {
     configurable: true,
     writable: true,
     value() {
@@ -937,6 +943,7 @@ function patchSession(session) {
       return view === void 0 ? prototypeToolHistory.call(this) : view.toolHistory;
     }
   });
+  installed.set(session, descriptors);
 }
 __name(patchSession, "patchSession");
 function installBranchView(ctx) {
@@ -948,19 +955,35 @@ function installBranchView(ctx) {
   }, "patch");
   const unpatch = /* @__PURE__ */ __name((session) => {
     if (!patched.delete(session)) return;
-    for (const key of ownKeys) Reflect.deleteProperty(session, key);
+    const descriptors = installed.get(session);
+    if (descriptors === void 0) return;
+    for (const [key, ours] of descriptors) {
+      const current = Object.getOwnPropertyDescriptor(session, key);
+      if (current === void 0) continue;
+      if (current.get !== ours.get || current.set !== ours.set || current.value !== ours.value) continue;
+      Reflect.deleteProperty(session, key);
+    }
+    installed.delete(session);
   }, "unpatch");
   for (const session of ctx.sessions.list()) patch(session);
   const offCreated = ctx.on("session/created", patch);
   const offDisposed = ctx.on("session/disposed", unpatch);
-  const prepare = ctx.sessions.prepare.bind(ctx.sessions);
-  ctx.sessions.prepare = ((...args) => {
-    const session = prepare(...args);
-    patchSession(session);
+  const hadOwnPrepare = Object.hasOwn(ctx.sessions, "prepare");
+  const prepare = ctx.sessions.prepare;
+  const prepareBound = prepare.bind(ctx.sessions);
+  let live = true;
+  const wrapper = /* @__PURE__ */ __name(((...args) => {
+    const session = prepareBound(...args);
+    if (live) patch(session);
     return session;
-  });
+  }), "wrapper");
+  ctx.sessions.prepare = wrapper;
   return () => {
-    ctx.sessions.prepare = prepare;
+    live = false;
+    if (ctx.sessions.prepare === wrapper) {
+      if (hadOwnPrepare) ctx.sessions.prepare = prepare;
+      else Reflect.deleteProperty(ctx.sessions, "prepare");
+    }
     offCreated();
     offDisposed();
     for (const session of [...patched]) unpatch(session);
@@ -1273,7 +1296,7 @@ var treeSchema = zod.object({
   nodes: zod.array(zod.object({
     seq: zod.number().int().nonnegative(),
     parent: zod.number().int().nonnegative().nullable(),
-    kind: zod.enum(["user", "assistant", "tool", "compaction", "branch-summary", "developer", "system", "model", "label"]),
+    kind: zod.enum(["user", "assistant", "tool", "compaction", "branch-summary", "developer", "system", "model"]),
     preview: zod.string(),
     injected: zod.boolean(),
     source: zod.string().nullable(),
@@ -1324,7 +1347,7 @@ var treeSchema = zod.object({
 }).strict();
 var treeProjection = {
   key: "ompTree",
-  stateVersion: 12,
+  stateVersion: 13,
   stateSchema: treeSchema,
   init: /* @__PURE__ */ __name(() => EMPTY_TREE, "init"),
   apply: applyEvent,
@@ -1488,7 +1511,9 @@ __publicField(_SessionTreeService, "Config", z.object({
 }));
 var SessionTreeService = _SessionTreeService;
 export {
+  BranchToolHistory,
   SessionTreeService as default,
   installBranchView,
+  treeOf,
   treeProjection
 };

@@ -138,7 +138,7 @@ const spec: TypertRemoteSpec = {
         },
       ],
       result: moved,
-      sourceLocation: { file: 'packages/session-tree/src/index.ts', line: 212, column: 3 },
+      sourceLocation: { file: 'packages/session-tree/src/index.ts', line: 248, column: 3 },
     },
     'ompSessionTree/label': {
       service: 'ompSessionTree',
@@ -171,7 +171,7 @@ const spec: TypertRemoteSpec = {
         },
       ],
       result: settled,
-      sourceLocation: { file: 'packages/session-tree/src/index.ts', line: 181, column: 3 },
+      sourceLocation: { file: 'packages/session-tree/src/index.ts', line: 217, column: 3 },
     },
     'ompSessionTree/cancelCompaction': {
       service: 'ompSessionTree',
@@ -197,7 +197,7 @@ const spec: TypertRemoteSpec = {
         },
       ],
       result: settled,
-      sourceLocation: { file: 'packages/session-tree/src/index.ts', line: 190, column: 3 },
+      sourceLocation: { file: 'packages/session-tree/src/index.ts', line: 226, column: 3 },
     },
     'ompSessionTree/cancelMove': {
       service: 'ompSessionTree',
@@ -216,7 +216,7 @@ const spec: TypertRemoteSpec = {
         },
       ],
       result: settled,
-      sourceLocation: { file: 'packages/session-tree/src/index.ts', line: 265, column: 3 },
+      sourceLocation: { file: 'packages/session-tree/src/index.ts', line: 301, column: 3 },
     },
     'ompSessionTree/images': {
       service: 'ompSessionTree',
@@ -242,7 +242,7 @@ const spec: TypertRemoteSpec = {
         },
       ],
       result: images,
-      sourceLocation: { file: 'packages/session-tree/src/index.ts', line: 272, column: 3 },
+      sourceLocation: { file: 'packages/session-tree/src/index.ts', line: 308, column: 3 },
     },
     'ompSessionTree/features': {
       service: 'ompSessionTree',
@@ -287,7 +287,7 @@ const spec: TypertRemoteSpec = {
         },
       ],
       result: textOrNull,
-      sourceLocation: { file: 'packages/session-tree/src/index.ts', line: 281, column: 3 },
+      sourceLocation: { file: 'packages/session-tree/src/index.ts', line: 324, column: 3 },
     },
     'ompSessionTree/preview': {
       service: 'ompSessionTree',
@@ -313,7 +313,7 @@ const spec: TypertRemoteSpec = {
         },
       ],
       result: previewed,
-      sourceLocation: { file: 'packages/session-tree/src/index.ts', line: 290, column: 3 },
+      sourceLocation: { file: 'packages/session-tree/src/index.ts', line: 333, column: 3 },
     },
   },
 }

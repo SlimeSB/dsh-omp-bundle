@@ -2,20 +2,27 @@
   "name": "dsh-omp-bundle",
   "version": "0.1.0",
   "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "files": [
     "cordis.patch.yml",
-    "presets.patch.yml"
+    "presets.patch.yml",
+    "README.md"
   ],
   "engines": {
-    "node": ">=20",
+    "node": ">=22.18",
     "dsh": ">=0.2.3-0 <0.3.0-0"
   },
+  "packageManager": "pnpm@12.18.0",
   "scripts": {
     "build": "node build/build.mjs",
     "gen:presets": "node build/gen-presets.mjs",
-    "link:harness": "node scripts/link-harness.mjs",
-    "check": "node ../deepseek-harness/node_modules/typescript/bin/tsc -p tsconfig.check.json --noEmit && node ../deepseek-harness/node_modules/typescript/bin/tsc -p tsconfig.check.client.json --noEmit"
+    "check": "tsc -p tsconfig.check.json --noEmit && tsc -p tsconfig.check.client.json --noEmit",
+    "test": "pnpm build && node --test",
+    "pack:all": "pnpm build && pnpm --filter @dsh-omp/session-tree --filter @dsh-omp/tab-complete --filter @dsh-omp/tree-compaction pack && pnpm pack",
+    "publish:all": "pnpm build && pnpm --filter @dsh-omp/session-tree --filter @dsh-omp/tab-complete --filter @dsh-omp/tree-compaction publish --access public && pnpm publish --access public"
   },
   "dsh": {
     "bundle": {
@@ -26,8 +33,44 @@
     }
   },
   "dependencies": {
-    "@dsh-omp/session-tree": "file:./packages/session-tree",
-    "@dsh-omp/tab-complete": "file:./packages/tab-complete",
-    "@dsh-omp/tree-compaction": "file:./packages/tree-compaction"
+    "@dsh-omp/session-tree": "workspace:^",
+    "@dsh-omp/tab-complete": "workspace:^",
+    "@dsh-omp/tree-compaction": "workspace:^"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "4.2.0-alpha.2",
+    "@deepseek-ai/dsh-agent": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-api-gateway": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-api-remotes": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-api-session-controller": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-attachment": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-brand": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-client-locale": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-client-store": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-client-ui-commands": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-client-ui-conversation": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-client-ui-layout": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-client-ui-renderer": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-client-ui-session": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-client-ui-sidebar-right": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-client-ui-slots": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-client-ui-tool": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-client-ui-workspace": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-commands": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-compaction": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-llm": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-session": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-session-projection": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-token-meter": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-tools": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-typert-protocol": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-util-values": "0.2.3-alpha.3",
+    "@deepseek-ai/schemastery": "3.20.0-alpha.2",
+    "@types/node": "^24.19.4",
+    "@types/react": "^18.3.32",
+    "esbuild": "0.25.12",
+    "immer": "10.2.0",
+    "typescript": "5.9.3",
+    "zustand": "4.5.7"
   }
 }

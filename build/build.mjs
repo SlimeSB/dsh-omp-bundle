@@ -1,27 +1,10 @@
 import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, readdirSync, existsSync, rmSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
+import { build } from 'esbuild'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
-const harness = join(root, '..', 'deepseek-harness')
-
-// The bundle ships no toolchain: borrow the harness install's esbuild.
-async function loadEsbuild() {
-  const candidates = [
-    process.env.ESBUILD_PATH,
-    join(harness, 'node_modules', 'esbuild'),
-    join(harness, 'node_modules', '.pnpm', 'esbuild@0.25.12', 'node_modules', 'esbuild'),
-  ].filter(candidate => candidate !== undefined && existsSync(candidate))
-  for (const candidate of candidates) {
-    try {
-      return await import(pathToFileURL(join(candidate, 'lib', 'main.js')).href)
-    } catch {}
-  }
-  throw new Error('esbuild not found; set ESBUILD_PATH to a directory containing lib/main.js')
-}
-
-const { build } = await loadEsbuild()
 const HOST_EXTERNAL = ['@deepseek-ai/*', 'zod']
 const CORE_ALIAS = {
   '@dsh-omp/tree-core': join(root, 'packages', 'tree-core', 'src', 'index.ts'),

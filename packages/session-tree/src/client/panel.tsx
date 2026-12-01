@@ -33,7 +33,6 @@ export interface Messages {
   readonly kindDeveloper: string
   readonly kindSystem: string
   readonly kindModel: string
-  readonly kindLabel: string
   readonly labelPlaceholder: string
   readonly contextSeen: string
   readonly leaf: string
@@ -135,7 +134,6 @@ function kindLabel(kind: TreeNodeKind, t: (key: keyof Messages) => string): stri
     case 'developer': return t('kindDeveloper')
     case 'system': return t('kindSystem')
     case 'model': return t('kindModel')
-    case 'label': return t('kindLabel')
   }
 }
 

@@ -12,7 +12,7 @@ import { summarize as runSummary } from '@dsh-omp/tree-core/host'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { Message } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-token-meter'
-import { installBranchView, treeOf } from './view.ts'
+import { BranchToolHistory, installBranchView, treeOf } from './view.ts'
 import { registerTreeTools } from './tools.ts'
 import type { Session, SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
 
@@ -92,7 +92,7 @@ function checkpointOf(session: Session, summary: number): number | null {
   return null
 }
 
-export { installBranchView }
+export { BranchToolHistory, installBranchView, treeOf }
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -117,7 +117,7 @@ const treeSchema: ZodType<TreeState> = zod.object({
   nodes: zod.array(zod.object({
     seq: zod.number().int().nonnegative(),
     parent: zod.number().int().nonnegative().nullable(),
-    kind: zod.enum(['user', 'assistant', 'tool', 'compaction', 'branch-summary', 'developer', 'system', 'model', 'label']),
+    kind: zod.enum(['user', 'assistant', 'tool', 'compaction', 'branch-summary', 'developer', 'system', 'model']),
     preview: zod.string(),
     injected: zod.boolean(),
     source: zod.string().nullable(),
@@ -170,7 +170,7 @@ const treeSchema: ZodType<TreeState> = zod.object({
 /** The folded tree, published whole; summaries skip it because it grows with the log. */
 export const treeProjection = {
   key: 'ompTree',
-  stateVersion: 12,
+  stateVersion: 13,
   stateSchema: treeSchema,
   init: () => EMPTY_TREE,
   apply: applyEvent,

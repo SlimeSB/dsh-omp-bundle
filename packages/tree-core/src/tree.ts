@@ -10,7 +10,7 @@ declare module '@deepseek-ai/dsh-session-projection/types' {
 }
 
 /** What one row of the tree was taken from. */
-export type TreeNodeKind = 'user' | 'assistant' | 'tool' | 'compaction' | 'branch-summary' | 'developer' | 'system' | 'model' | 'label'
+export type TreeNodeKind = 'user' | 'assistant' | 'tool' | 'compaction' | 'branch-summary' | 'developer' | 'system' | 'model'
 
 /** One conversation entry committed to the log; `seq` is its identity. */
 export interface TreeNode {
@@ -232,10 +232,6 @@ export function previewOf(event: SessionEvent, calls: Readonly<Record<string, st
     const text = snippet(textOf(message?.['content']))
     return text === '' ? '(no content)' : text
   }
-  if (facts.type === 'plugin:omp-tree/label') {
-    const label = asRecord(facts.data)?.['label']
-    return typeof label === 'string' && label !== '' ? `[label: ${label}]` : '[label: (cleared)]'
-  }
   return ''
 }
 
@@ -338,17 +334,11 @@ export function applyEvent(state: TreeState, event: SessionEvent): TreeState {
   }
   const label = labelOf(event)
   if (label !== null) {
-    if (!state.nodes.some(node => node.seq === label.node)) return state
+    const target = state.nodes.find(node => node.seq === label.node)
+    if (target === undefined) return state
     const value = label.label === '' ? null : label.label
-    const preview = previewOf(event, state.calls)
-    return {
-      ...state,
-      nodes: [
-        ...state.nodes.map(node => node.seq === label.node ? { ...node, label: value } : node),
-        { seq: facts.seq, parent: state.cursor, kind: 'label', preview, injected: false, source: null, label: null },
-      ],
-      cursor: facts.seq,
-    }
+    if (target.label === value) return state
+    return { ...state, nodes: state.nodes.map(node => node.seq === label.node ? { ...node, label: value } : node) }
   }
   if (facts.type === 'plugin:omp-tree/shadow') {
     const data = asRecord(facts.data)
@@ -465,6 +455,34 @@ export function onBranch(ranges: readonly SeqRange[], seq: number): boolean {
   return ranges.some(range => seq >= range.start && seq <= range.end)
 }
 
+/** One branch's ranges, replacements, hidden entries, and the shadow records that apply. */
+export interface BranchVisibility {
+  readonly ranges: readonly SeqRange[]
+  readonly cancelled: ReadonlySet<number>
+  readonly replaced: ReadonlySet<number>
+  readonly hidden: ReadonlySet<number>
+  readonly shadows: readonly TreeShadow[]
+}
+
+/** The single source of truth for what a branch hides; the model view and the UI filter both read it. */
+export function branchVisibility(state: TreeState): BranchVisibility {
+  const ranges = keepRanges(state)
+  const cancelled = new Set(state.unshadows)
+  const shadows = state.shadows.filter(shadow => !cancelled.has(shadow.seq) && onBranch(ranges, shadow.atSeq))
+  const hidden = new Set<number>()
+  for (const shadow of shadows) for (const seq of shadow.shadowed) hidden.add(seq)
+  return { ranges, cancelled, replaced: replacedSetOf(state, ranges), hidden, shadows }
+}
+
+function replacedSetOf(state: TreeState, ranges: readonly SeqRange[]): ReadonlySet<number> {
+  const hidden = new Set<number>()
+  for (const replacement of state.replacements) {
+    if (!onBranch(ranges, replacement.seq)) continue
+    for (let seq = replacement.start; seq <= replacement.end; seq += 1) hidden.add(seq)
+  }
+  return hidden
+}
+
 /** Elisions committed on the live branch, oldest first; applying them in order lets later ones win. */
 export function elisionsOf(state: TreeState): readonly TreeElision[] {
   const ranges = keepRanges(state)
@@ -473,19 +491,13 @@ export function elisionsOf(state: TreeState): readonly TreeElision[] {
 
 /** Seqs hidden by replacements whose event is still on the live branch. */
 export function replacedOf(state: TreeState): readonly number[] {
-  const ranges = keepRanges(state)
-  const hidden = new Set<number>()
-  for (const replacement of state.replacements) {
-    if (!onBranch(ranges, replacement.seq)) continue
-    for (let seq = replacement.start; seq <= replacement.end; seq += 1) hidden.add(seq)
-  }
-  return [...hidden].sort((left, right) => left - right)
+  return [...replacedSetOf(state, keepRanges(state))].sort((left, right) => left - right)
 }
 
 /** Branch-aware parents: a hidden node's children continue from the replacement that hid it. */
 export function parentsOf(state: TreeState): ReadonlyMap<number, number | null> {
-  const hidden = new Set(replacedOf(state))
   const ranges = keepRanges(state)
+  const hidden = replacedSetOf(state, ranges)
   const replacements = state.replacements.filter(replacement => onBranch(ranges, replacement.seq))
   const rawParent = new Map(state.nodes.map(node => [node.seq, node.parent]))
   const replacementOf = (seq: number): number | undefined => {
@@ -524,9 +536,4 @@ export function parentsOf(state: TreeState): ReadonlyMap<number, number | null> 
     parents.set(node.seq, resolve(node.parent, node.seq))
   }
   return parents
-}
-
-/** Only a human request prefix is a safe cut; ending elsewhere can leave an unanswered tool call. */
-export function isBranchPoint(node: TreeNode): boolean {
-  return (node.kind === 'user' && !node.injected) || node.kind === 'compaction' || node.kind === 'branch-summary'
 }

@@ -154,10 +154,6 @@ function previewOf(event, calls = {}) {
     const text = snippet(textOf(message?.["content"]));
     return text === "" ? "(no content)" : text;
   }
-  if (facts.type === "plugin:omp-tree/label") {
-    const label = asRecord(facts.data)?.["label"];
-    return typeof label === "string" && label !== "" ? `[label: ${label}]` : "[label: (cleared)]";
-  }
   return "";
 }
 __name(previewOf, "previewOf");
@@ -254,17 +250,11 @@ function applyEvent(state, event) {
   }
   const label = labelOf(event);
   if (label !== null) {
-    if (!state.nodes.some((node) => node.seq === label.node)) return state;
+    const target = state.nodes.find((node) => node.seq === label.node);
+    if (target === void 0) return state;
     const value = label.label === "" ? null : label.label;
-    const preview2 = previewOf(event, state.calls);
-    return {
-      ...state,
-      nodes: [
-        ...state.nodes.map((node) => node.seq === label.node ? { ...node, label: value } : node),
-        { seq: facts.seq, parent: state.cursor, kind: "label", preview: preview2, injected: false, source: null, label: null }
-      ],
-      cursor: facts.seq
-    };
+    if (target.label === value) return state;
+    return { ...state, nodes: state.nodes.map((node) => node.seq === label.node ? { ...node, label: value } : node) };
   }
   if (facts.type === "plugin:omp-tree/shadow") {
     const data = asRecord(facts.data);
@@ -374,24 +364,36 @@ function onBranch(ranges, seq) {
   return ranges.some((range) => seq >= range.start && seq <= range.end);
 }
 __name(onBranch, "onBranch");
+function branchVisibility(state) {
+  const ranges = keepRanges(state);
+  const cancelled = new Set(state.unshadows);
+  const shadows = state.shadows.filter((shadow) => !cancelled.has(shadow.seq) && onBranch(ranges, shadow.atSeq));
+  const hidden = /* @__PURE__ */ new Set();
+  for (const shadow of shadows) for (const seq of shadow.shadowed) hidden.add(seq);
+  return { ranges, cancelled, replaced: replacedSetOf(state, ranges), hidden, shadows };
+}
+__name(branchVisibility, "branchVisibility");
+function replacedSetOf(state, ranges) {
+  const hidden = /* @__PURE__ */ new Set();
+  for (const replacement of state.replacements) {
+    if (!onBranch(ranges, replacement.seq)) continue;
+    for (let seq = replacement.start; seq <= replacement.end; seq += 1) hidden.add(seq);
+  }
+  return hidden;
+}
+__name(replacedSetOf, "replacedSetOf");
 function elisionsOf(state) {
   const ranges = keepRanges(state);
   return state.elisions.filter((elision) => onBranch(ranges, elision.seq));
 }
 __name(elisionsOf, "elisionsOf");
 function replacedOf(state) {
-  const ranges = keepRanges(state);
-  const hidden = /* @__PURE__ */ new Set();
-  for (const replacement of state.replacements) {
-    if (!onBranch(ranges, replacement.seq)) continue;
-    for (let seq = replacement.start; seq <= replacement.end; seq += 1) hidden.add(seq);
-  }
-  return [...hidden].sort((left, right) => left - right);
+  return [...replacedSetOf(state, keepRanges(state))].sort((left, right) => left - right);
 }
 __name(replacedOf, "replacedOf");
 function parentsOf(state) {
-  const hidden = new Set(replacedOf(state));
   const ranges = keepRanges(state);
+  const hidden = replacedSetOf(state, ranges);
   const replacements = state.replacements.filter((replacement) => onBranch(ranges, replacement.seq));
   const rawParent = new Map(state.nodes.map((node) => [node.seq, node.parent]));
   const replacementOf = /* @__PURE__ */ __name((seq) => {
@@ -431,10 +433,6 @@ function parentsOf(state) {
   return parents;
 }
 __name(parentsOf, "parentsOf");
-function isBranchPoint(node) {
-  return node.kind === "user" && !node.injected || node.kind === "compaction" || node.kind === "branch-summary";
-}
-__name(isBranchPoint, "isBranchPoint");
 
 // packages/tree-core/src/elide.ts
 var PREVIEW_LIMIT2 = 160;
@@ -834,6 +832,7 @@ export {
   TURN_PREFIX_INSTRUCTION,
   UPDATE_COMPACTION_INSTRUCTION,
   applyEvent,
+  branchVisibility,
   elideMessage,
   elisionsOf,
   factsOf,
@@ -844,7 +843,6 @@ export {
   formatToolCall,
   frameSummary,
   injectedOf,
-  isBranchPoint,
   keepRanges,
   kindOf,
   mergeFiles,

@@ -1,9 +1,13 @@
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import type {} from '@deepseek-ai/dsh-api-gateway/client'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
+import type {} from '@deepseek-ai/dsh-api-session-controller/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-commands/client'
+import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
+import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client'
@@ -81,7 +85,6 @@ const en: Messages = {
   kindDeveloper: 'developer',
   kindSystem: 'system',
   kindModel: 'model',
-  kindLabel: 'label',
   labelPlaceholder: 'Label this entry',
   currentBranch: 'current',
   jumpTitle: 'Jump to this entry?',
@@ -133,7 +136,6 @@ const zh: Messages = {
   kindDeveloper: '开发者',
   kindSystem: '系统',
   kindModel: '模型',
-  kindLabel: '标签',
   labelPlaceholder: '给这一条起个标签',
   currentBranch: '当前',
   jumpTitle: '跳转到这一条？',
@@ -192,21 +194,33 @@ export function apply(ctx: ClientContext): void {
         }
         const text = target.isUser ? await draftOf(sessionId, target.seq) : null
         const images = target.isUser ? await imagesOf(sessionId, target.seq) : []
-        const child = await ctx.uiWorkspace.forkSession(sessionId, undefined, { atSeq: target.atSeq })
+        const child = await ctx.uiWorkspace.forkSession(sessionId, undefined, { atSeq: target.atSeq, allowMigration: true })
         ctx.uiWorkspace.openSession(child)
         showRewindToast(sessionId, target.dropped)
-        // openSession announces the child binding asynchronously; retry briefly before giving up.
-        const fill = (attempt: number): void => {
+        // openSession publishes the child binding asynchronously; apply the draft once it exists.
+        const fill = (): boolean => {
           const binding = ctx.sessions.binding(child)
           const conversation = ctx.get('conversation') as ConversationController | undefined
-          if (binding === undefined || conversation === undefined) {
-            if (attempt < 20) setTimeout(() => fill(attempt + 1), 50)
-            return
-          }
+          if (binding === undefined || conversation === undefined) return false
           if (text !== null && text.trim() !== '') conversation.input.for(binding.ctx).setDraft(text)
           if (images.length > 0) treeInjected().actions.restoreImages(child, images)
+          return true
         }
-        setTimeout(() => fill(0), 0)
+        if (!fill()) {
+          let stop: (() => void) | undefined
+          let timer: ReturnType<typeof setTimeout> | undefined
+          const settle = (): void => {
+            if (!fill()) return
+            stop?.()
+            if (timer !== undefined) clearTimeout(timer)
+          }
+          stop = ctx.sessions.list.subscribe(settle)
+          timer = setTimeout(() => {
+            stop?.()
+            if (!fill()) console.warn(`omp-session-tree: session ${child} did not open; prompt draft was not restored`)
+          }, 5000)
+          settle()
+        }
       },
       cancelCompaction: (sessionId, node) => cancelCompaction(sessionId, node),
       restoreImages: (sessionId, images) => {

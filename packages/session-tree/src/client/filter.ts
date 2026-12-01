@@ -1,5 +1,5 @@
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import { keepRanges, onBranch, replacedOf } from '@dsh-omp/tree-core'
+import { branchVisibility, onBranch } from '@dsh-omp/tree-core'
 import type { TreeState } from '@dsh-omp/tree-core'
 
 /** The window and delta shapes this filter forwards; structural so no client internals leak in. */
@@ -60,11 +60,11 @@ function filterSource(base: EventSource, face: Face): EventSource {
   const getSnapshot = (): EventWindow => {
     const window = base.getSnapshot()
     const state = face.getSnapshot() as TreeState | undefined
-    const replaced = state === undefined ? new Set<number>() : new Set(replacedOf(state))
-    const ranges = state === undefined ? undefined : keepRanges(state)
-    const cancelled = state === undefined ? undefined : new Set(state.unshadows)
-    const shadows = state === undefined || ranges === undefined ? undefined : state.shadows.filter(shadow => cancelled?.has(shadow.seq) !== true && onBranch(ranges, shadow.atSeq))
-    const hidden = shadows === undefined ? undefined : new Set(shadows.flatMap(shadow => shadow.shadowed))
+    const visibility = state === undefined ? undefined : branchVisibility(state)
+    const replaced = visibility?.replaced ?? new Set<number>()
+    const ranges = visibility?.ranges
+    const shadows = visibility?.shadows
+    const hidden = visibility?.hidden
     const nextRangeKey = ranges === undefined ? '*' : ranges.map(range => `${range.start}:${range.end}`).join(',')
     const nextShadowKey = shadows === undefined ? '*' : shadows.map(shadow => `${shadow.atSeq}:${shadow.shadowed.length}`).join(',')
     const nextReplacedKey = [...replaced].sort((left, right) => left - right).join(',')
@@ -134,15 +134,31 @@ function filterSource(base: EventSource, face: Face): EventSource {
  * event window. Conversation views build from that window, never from the raw log.
  */
 export function installWindowFilter(sessions: { binding(id: SessionId): unknown }): () => void {
-  const original = sessions.binding.bind(sessions)
-  const wrapped = new WeakSet<object>()
-  sessions.binding = (id: SessionId) => {
-    const binding = original(id)
-    if (binding === null || typeof binding !== 'object' || wrapped.has(binding)) return binding
-    wrapped.add(binding)
+  const hadOwnBinding = Object.hasOwn(sessions, 'binding')
+  const original = sessions.binding
+  const patched = new Map<object, { readonly original: EventSource, readonly wrapped: EventSource }>()
+  let live = true
+  const wrapper = ((id: SessionId) => {
+    const binding = original.call(sessions, id)
+    if (!live || binding === null || typeof binding !== 'object' || patched.has(binding)) return binding
     const record = binding as Binding
-    record.eventSource = filterSource(record.eventSource, record.session.projections.faceOf('ompTree'))
+    const before = record.eventSource
+    const wrapped = filterSource(before, record.session.projections.faceOf('ompTree'))
+    record.eventSource = wrapped
+    patched.set(record, { original: before, wrapped })
     return binding
+  }) as typeof original
+  sessions.binding = wrapper
+  return () => {
+    live = false
+    if (sessions.binding === wrapper) {
+      if (hadOwnBinding) sessions.binding = original
+      else Reflect.deleteProperty(sessions, 'binding')
+    }
+    for (const [binding, record] of patched) {
+      const target = binding as Binding
+      if (target.eventSource === record.wrapped) target.eventSource = record.original
+    }
+    patched.clear()
   }
-  return () => { sessions.binding = original }
 }
