@@ -1,7 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
-import { Session, foldRequestHeader } from '@deepseek-ai/dsh-session'
+import { Session as SessionImpl, canonicalHeader } from '@deepseek-ai/dsh-session-store'
 import type {
-  EpochHeader, RequestContext, SessionEvent, SessionSeq, SessionSurface, SystemSurfaceNode,
+  EpochHeader, RequestContext, Session, SessionEvent, SessionSeq, SessionSurface, SystemSurfaceNode,
 } from '@deepseek-ai/dsh-session'
 import { freezeMessage } from '@deepseek-ai/dsh-llm'
 import type { Message, ToolHistory, ToolSchema } from '@deepseek-ai/dsh-llm'
@@ -20,11 +20,11 @@ interface BranchView {
 const treeCaches = new WeakMap<Session, { seq: number, state: TreeState }>()
 const viewCaches = new WeakMap<Session, { key: string, view: BranchView }>()
 
-const surfaceDescriptor = Object.getOwnPropertyDescriptor(Session.prototype, 'surface')
-const prototypeDeriveMessages = Session.prototype.deriveMessages
-const prototypeRequestHeader = Session.prototype.requestHeader
-const prototypeRequestContext = Session.prototype.requestContext
-const prototypeToolHistory = Session.prototype.toolHistory
+const surfaceDescriptor = Object.getOwnPropertyDescriptor(SessionImpl.prototype, 'surface')
+const prototypeDeriveMessages = SessionImpl.prototype.deriveMessages
+const prototypeRequestHeader = SessionImpl.prototype.requestHeader
+const prototypeRequestContext = SessionImpl.prototype.requestContext
+const prototypeToolHistory = SessionImpl.prototype.toolHistory
 
 /** The unpatched surface: the real fold, used only for generation counters. */
 function realSurfaceOf(session: Session): SessionSurface {
@@ -136,6 +136,14 @@ function stripUnpairedToolCalls(messages: readonly Message[]): Message[] {
     out.push(freezeMessage({ ...message, content }))
   }
   return out
+}
+
+/** The header in force after the branch's last snapshot; the host keeps only the incremental fold. */
+function foldRequestHeader(events: readonly SessionEvent[]): EpochHeader | undefined {
+  let header: EpochHeader | undefined
+  // shortcut: mirrors the host's deleted offline fold; swap back once dsh-session-store exports one.
+  for (const event of events) if (event.type === 'request/header') header = canonicalHeader(event.data.header)
+  return header
 }
 
 function buildView(session: Session, events: readonly SessionEvent[], skip: ReadonlySet<number>, elisions: readonly TreeElision[]): BranchView {

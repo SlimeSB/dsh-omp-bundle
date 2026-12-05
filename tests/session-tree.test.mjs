@@ -1,9 +1,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { Session } from '@deepseek-ai/dsh-session'
+import { buildSessionHeader, checkSessionLog } from '@deepseek-ai/dsh-session'
+import { ArraySessionData } from '@deepseek-ai/dsh-session-data'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import { BranchToolHistory, installBranchView, treeOf } from '../packages/session-tree/lib/index.js'
 
 const event = (seq, type, data) => ({ seq, type, time: seq, data })
+
+const newSession = (id) => Session.fromData(
+  new ArraySessionData(checkSessionLog(id, buildSessionHeader(id), undefined, undefined, 'snapshot')),
+  { mode: 'create' },
+)
 
 test('treeOf extends its fold as events commit', () => {
   const events = [event(0, 'user/message', {
@@ -24,7 +31,7 @@ test('treeOf extends its fold as events commit', () => {
 test('BranchToolHistory matches Session.toolHistory', () => {
   const tools = [{ name: 'read', description: 'read', parameters: { type: 'object', properties: {} } }]
   const changed = [{ name: 'read', description: 'changed', parameters: { type: 'object', properties: {} } }]
-  const session = Session.create('contract-test')
+  const session = newSession('contract-test')
   const ours = new BranchToolHistory()
   const steps = [
     ['request/header', { header: { tools }, reason: 'series', startsSeries: true }],
